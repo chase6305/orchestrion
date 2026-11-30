@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Remove cancelled workflow nodes directly from dispatch and resource queues.
-  Release cancelled definitions promptly and bound leftover queue keys.
+  Group removals by queue, release cancelled definitions and bound heap growth.
+  Keep dispatch accounting coherent if feedback cleanup triggers cancellation.
 - Checkpoint accepted device tickets returned during native cancellation cleanup
   so the adapter can request stop and confirm the device outcome. Preserve
   matching final query results received during cancellation within the stop budget.

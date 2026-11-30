@@ -342,7 +342,7 @@ def test_failed_submission_does_not_reserve_a_key_or_exhaust_retention():
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("failure_at", [1, 2])
+@pytest.mark.parametrize("failure_at", [1, 2, "second_claim"])
 def test_ready_queue_preparation_failure_releases_admission_and_allows_key_reuse(
     failure_at, monkeypatch
 ):
@@ -359,11 +359,15 @@ def test_ready_queue_preparation_failure_releases_admission_and_allows_key_reuse
                 Node("dependent", "record", after=("second",)),
             )
         )
+        claims = (ResourceClaim("arm"), ResourceClaim("tool"))
         engine = WorkflowEngine(
-            [Action("record", record, (ResourceClaim("arm"),))], [Resource("arm")]
+            [Action("record", record, claims)], [Resource("arm"), Resource("tool")]
         )
         attempts = []
         prepare = engine._make_ready
+        tool_queue = engine._resource_waiters["tool"]
+        queue_type = type(tool_queue)
+        push = queue_type.push
 
         def fail_preparation(run, item):
             prepare(run, item)
@@ -371,9 +375,17 @@ def test_ready_queue_preparation_failure_releases_admission_and_allows_key_reuse
             if len(attempts) == failure_at:
                 raise RuntimeError("ready queue preparation failed")
 
+        def fail_claim_insertion(queue, entry):
+            if queue is tool_queue:
+                raise RuntimeError("ready queue preparation failed")
+            push(queue, entry)
+
         try:
             with monkeypatch.context() as failure:
-                failure.setattr(engine, "_make_ready", fail_preparation)
+                if failure_at == "second_claim":
+                    failure.setattr(queue_type, "push", fail_claim_insertion)
+                else:
+                    failure.setattr(engine, "_make_ready", fail_preparation)
                 with pytest.raises(
                     RuntimeError, match="ready queue preparation failed"
                 ):
@@ -383,8 +395,10 @@ def test_ready_queue_preparation_failure_releases_admission_and_allows_key_reuse
             snapshot = engine.scheduler_snapshot()
             assert snapshot["active_runs"] == 0
             assert snapshot["running_actions"] == 0
-            assert snapshot["resources"]["arm"]["waiting"] == 0
-            assert snapshot["resources"]["arm"]["used"] == 0
+            for resource in snapshot["resources"].values():
+                assert resource["waiting"] == 0
+                assert resource["next_operation"] is None
+                assert resource["used"] == 0
             retry = engine.submit(workflow, idempotency_key="retry")
             assert (await retry.wait(1)).status is RunStatus.SUCCEEDED
             assert calls == ["first", "second", "dependent"]

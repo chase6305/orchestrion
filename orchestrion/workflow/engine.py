@@ -9,7 +9,7 @@ from collections import OrderedDict, deque
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from orchestrion.schema import CommandValidationError
 from orchestrion.utils.errors import exception_description as _error_text
@@ -45,7 +45,7 @@ from .model import (
     _snapshot,
     _timeout,
 )
-from .ready_queue import ReadyEntry, ReadyQueue
+from .ready_queue import ReadyEntry, ReadyNode, ReadyQueue
 from .recovery import restore_journal
 from .run import WorkflowRun
 
@@ -683,20 +683,39 @@ class WorkflowEngine:
             run._deadline_timer.cancel()
         run._status = RunStatus.CANCELLING
         settlements = [] if self._journal is not None else None
-        wake_resources = set()
+        wake_queues = self._discard_ready_nodes(run)
         for node_id in run._results:
-            ready_key = run._ready_keys.pop(node_id, None)
-            if ready_key is not None and not self._closed:
-                self._ready_heap.discard(ready_key)
-                for claim in run._by_id[node_id].claims:
-                    if self._resource_waiters[claim.resource].discard(ready_key):
-                        wake_resources.add(claim.resource)
             self._stop_node(run, node_id, reason, settlements=settlements)
         if settlements:
             self._record_settlements(run, settlements)
         if not self._closed:
-            self._wake_waiters(wake_resources)
+            self._wake_waiters(wake_queues)
         self._wake.set()
+
+    def _discard_ready_nodes(self, run: WorkflowRun) -> List[ReadyQueue]:
+        if self._closed:
+            # Shutdown already clears all queues together.
+            run._ready_entries.clear()
+            return []
+        # Resolve affected queues before invalidating any shared entries. A
+        # partial admission may have inserted only the first resource claims.
+        removed: Dict[ReadyQueue, int] = {}
+        for _, _, ready_node in run._ready_entries.values():
+            item = ready_node.item
+            assert item is not None
+            for claim in item.claims[: ready_node.resource_count]:
+                queue = self._resource_waiters[claim.resource]
+                removed[queue] = removed.get(queue, 0) + 1
+            if ready_node.dispatch_queued:
+                removed[self._ready_heap] = removed.get(self._ready_heap, 0) + 1
+        for _, _, ready_node in run._ready_entries.values():
+            ready_node.retire()
+        run._ready_entries.clear()
+        wake_queues = []
+        for queue, count in removed.items():
+            if queue.remove_retired(count) and queue is not self._ready_heap:
+                wake_queues.append(queue)
+        return wake_queues
 
     def _expire_run(self, run: WorkflowRun) -> None:
         if (
@@ -729,36 +748,45 @@ class WorkflowEngine:
         claims = self._leases.pop(operation_id)
         for claim in claims:
             self._used[claim.resource] -= claim.units
-        self._wake_waiters(claim.resource for claim in claims)
+        self._wake_waiters(self._resource_waiters[claim.resource] for claim in claims)
 
     def _can_start(self, entry: ReadyEntry) -> bool:
+        item = entry[2].item
+        assert item is not None
         return all(
             self._resource_waiters[claim.resource].peek() is entry
             and self._used[claim.resource] + claim.units
             <= self._resources[claim.resource].capacity
-            for claim in entry.item.claims
+            for claim in item.claims
         )
 
     def _queue_candidate(self, entry: ReadyEntry) -> None:
-        if entry.key not in self._ready_heap and self._can_start(entry):
+        ready_node = entry[2]
+        if not ready_node.dispatch_queued and self._can_start(entry):
             self._ready_heap.push(entry)
+            ready_node.dispatch_queued = True
 
-    def _wake_waiters(self, resources: Iterable[str]) -> None:
+    def _wake_waiters(self, queues: Iterable[ReadyQueue]) -> None:
         if self._driver_error is not None:
             return
-        for name in resources:
-            entry = self._resource_waiters[name].peek()
+        for queue in queues:
+            entry = queue.peek()
             if entry is not None:
                 self._queue_candidate(entry)
 
     def _make_ready(self, run: WorkflowRun, item: CompiledNode) -> None:
-        run._transition(item.node.node_id, NodeStatus.READY)
+        node_id = item.node.node_id
+        run._transition(node_id, NodeStatus.READY)
+        # Evicting a feedback event can run an SDK finalizer that stops the run.
+        if run._results[node_id].status != NodeStatus.READY:
+            return
         self._ready_sequence += 1
-        key = (-item.node.priority, self._ready_sequence)
-        entry = ReadyEntry(key, run, item)
-        run._ready_keys[item.node.node_id] = key
+        ready_node = ReadyNode(run, item)
+        entry = (-item.node.priority, self._ready_sequence, ready_node)
+        run._ready_entries[node_id] = entry
         for claim in item.claims:
             self._resource_waiters[claim.resource].push(entry)
+            ready_node.resource_count += 1
         self._queue_candidate(entry)
 
     def _complete_node(
@@ -844,7 +872,7 @@ class WorkflowEngine:
         run._by_id.clear()
         run._remaining_dependencies.clear()
         run._successors.clear()
-        run._ready_keys.clear()
+        run._ready_entries.clear()
         run._contexts.clear()
         run._done.set_result(None)
         if not self._runs:
@@ -901,12 +929,16 @@ class WorkflowEngine:
             if attempts == _DISPATCH_BATCH_SIZE:
                 return True
             attempts += 1
-            key, run, item = entry = self._ready_heap.pop()
+            entry = self._ready_heap.pop()
+            ready_node = entry[2]
+            ready_node.dispatch_queued = False
+            run, item = ready_node.run, ready_node.item
+            assert run is not None and item is not None
             # Waiting graphs have their own timers. Check only this candidate
             # before reserving anything, even if the loop delayed its timer.
             self._check_run_deadline(run)
             node_id = item.node.node_id
-            if run._ready_keys.get(node_id) != key or not self._can_start(entry):
+            if run._ready_entries.get(node_id) is not entry or not self._can_start(entry):
                 continue
             context = ActionContext(
                 run.run_id,
@@ -927,11 +959,14 @@ class WorkflowEngine:
             for claim in item.claims:
                 self._used[claim.resource] += claim.units
             self._running_count += 1
-            run._transition(node_id, NodeStatus.RUNNING, started_at=time.time())
-            del run._ready_keys[node_id]
+            del run._ready_entries[node_id]
             for claim in item.claims:
                 self._resource_waiters[claim.resource].pop()
-            self._wake_waiters(claim.resource for claim in item.claims)
+            # Publish once queue and lease accounting are coherent for callbacks.
+            run._transition(node_id, NodeStatus.RUNNING, started_at=time.time())
+            self._wake_waiters(
+                self._resource_waiters[claim.resource] for claim in item.claims
+            )
             try:
                 worker = self._spawn(self._execute(run, item, context))
             except Exception as exc:

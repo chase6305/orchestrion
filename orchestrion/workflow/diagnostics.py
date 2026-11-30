@@ -78,7 +78,9 @@ def explain_node(run: "WorkflowRun", node_id: str) -> Dict[str, Any]:
                 )
             head = engine._resource_waiters[claim.resource].peek()
             if head is not None:
-                _, head_run, head_node = head
+                _, _, ready_node = head
+                head_run, head_node = ready_node.run, ready_node.item
+                assert head_run is not None and head_node is not None
                 if head_run is not run or head_node.node.node_id != node_id:
                     blockers.append(
                         {
@@ -124,7 +126,9 @@ def scheduler_snapshot(engine: "WorkflowEngine") -> Dict[str, Any]:
         if head is None:
             resource["next_operation"] = None
         else:
-            _, head_run, head_node = head
+            _, _, ready_node = head
+            head_run, head_node = ready_node.run, ready_node.item
+            assert head_run is not None and head_node is not None
             resource["next_operation"] = head_run.operation_id(head_node.node.node_id)
     counts = dict.fromkeys((status.value for status in NodeStatus), 0)
     for run in engine._runs.values():
