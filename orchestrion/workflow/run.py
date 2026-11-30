@@ -3,9 +3,9 @@
 import asyncio
 import time
 import uuid
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
 from .actions import ActionContext
 from .compiler import CompiledNode
@@ -48,14 +48,15 @@ class WorkflowRun:
         self._deadline_timer = None
         self._deadline_expired = False
         self._by_id = {item.node.node_id: item for item in compiled}
-        self._remaining_dependencies = {
-            item.node.node_id: len(item.dependencies) for item in compiled
-        }
-        self._successors = {node_id: [] for node_id in self._by_id}
+        self._remaining_dependencies: Dict[str, int] = {}
+        self._successors: Dict[str, List[str]] = defaultdict(list)
         self._ready_entries: Dict[str, ReadyEntry] = {}
         for item in compiled:
-            for dependency in item.dependencies:
-                self._successors[dependency].append(item.node.node_id)
+            if item.dependencies:
+                node_id = item.node.node_id
+                self._remaining_dependencies[node_id] = len(item.dependencies)
+                for dependency in item.dependencies:
+                    self._successors[dependency].append(node_id)
         self._unfinished = len(compiled)
         self._policy = workflow.failure_policy
         self._results = {

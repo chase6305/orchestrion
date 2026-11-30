@@ -808,7 +808,7 @@ class WorkflowEngine:
                 settlements = []
             settlements.append(run._results[node_id])
         run._unfinished -= 1
-        if not propagate:
+        if not propagate or node_id not in run._successors:
             if run._unfinished == 0:
                 self._finished_runs[run.run_id] = run
             if not deferred and settlements:
@@ -821,7 +821,7 @@ class WorkflowEngine:
             while completed:
                 predecessor = completed.popleft()
                 succeeded = run._results[predecessor].status == NodeStatus.SUCCEEDED
-                for successor in run._successors[predecessor]:
+                for successor in run._successors.get(predecessor, ()):
                     if run._results[successor].status != NodeStatus.PENDING:
                         continue
                     if succeeded:

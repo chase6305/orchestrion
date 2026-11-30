@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Store workflow dependency counts and successor lists only where edges exist.
+  Skip graph traversal allocation when leaf nodes complete.
 - Remove cancelled workflow nodes directly from dispatch and resource queues.
   Group removals by queue, release cancelled definitions and bound heap growth.
   Keep dispatch accounting coherent during feedback cleanup and journal failures.
