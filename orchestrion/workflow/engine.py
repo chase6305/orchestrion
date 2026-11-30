@@ -212,13 +212,13 @@ class WorkflowEngine:
         except (Exception, asyncio.CancelledError) as exc:
             self._journal_error = _error_text(exc)
             self._closed = True
+            self._clear_ready_queues()
             # Defer stop transitions until the current accounting update ends.
             self._loop.call_soon(self._stop_after_journal_failure)
             if strict:
                 raise JournalError(self._journal_error) from exc
 
     def _stop_after_journal_failure(self) -> None:
-        self._clear_ready_queues()
         for run in tuple(self._runs.values()):
             self._stop_run(run, "journal_failed")
         self._wake.set()
@@ -775,10 +775,12 @@ class WorkflowEngine:
                 self._queue_candidate(entry)
 
     def _make_ready(self, run: WorkflowRun, item: CompiledNode) -> None:
+        if self._closed:
+            return
         node_id = item.node.node_id
         run._transition(node_id, NodeStatus.READY)
         # Evicting a feedback event can run an SDK finalizer that stops the run.
-        if run._results[node_id].status != NodeStatus.READY:
+        if self._closed or run._results[node_id].status != NodeStatus.READY:
             return
         self._ready_sequence += 1
         ready_node = ReadyNode(run, item)
