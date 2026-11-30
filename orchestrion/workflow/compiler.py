@@ -1,6 +1,6 @@
 """Validate the whole graph before any adapter can perform device I/O."""
 
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from json import dumps
@@ -106,8 +106,9 @@ def compile_workflow(
             stable_references[node.node_id] = references
         nodes[node.node_id] = CompiledNode(node, dependencies, claims, action.version)
 
-    successors = {node_id: [] for node_id in nodes}
+    successors = defaultdict(list)
     indegree = {}
+    ready = deque()
     for node_id, compiled in nodes.items():
         if actions[compiled.node.action].input_schema is None:
             references = stable_references.get(node_id, ())
@@ -126,7 +127,10 @@ def compile_workflow(
             if dependencies != compiled.dependencies:
                 compiled = replace(compiled, dependencies=dependencies)
                 nodes[node_id] = compiled
-        indegree[node_id] = len(compiled.dependencies)
+        if compiled.dependencies:
+            indegree[node_id] = len(compiled.dependencies)
+        else:
+            ready.append(node_id)
         for dependency in compiled.dependencies:
             if dependency not in nodes:
                 raise ValueError("unknown dependency: " + dependency)
@@ -143,12 +147,11 @@ def compile_workflow(
                         )
                     ) from exc
 
-    ready = deque(node_id for node_id in nodes if indegree[node_id] == 0)
     ordered = []
     while ready:
         node_id = ready.popleft()
         ordered.append(nodes[node_id])
-        for successor in successors[node_id]:
+        for successor in successors.get(node_id, ()):
             indegree[successor] -= 1
             if indegree[successor] == 0:
                 ready.append(successor)

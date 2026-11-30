@@ -118,7 +118,7 @@ def test_explain_atomic_queue_head_even_when_requested_resource_is_free():
                     Workflow((Node("single", "record", claims=(ResourceClaim("a"),)),))
                 )
                 before = [
-                    list(entries) for entries in engine._resource_waiters.values()
+                    list(queue._heap) for queue in engine._resource_waiters.values()
                 ]
                 assert first.explain("both")["blockers"] == [
                     {
@@ -154,7 +154,9 @@ def test_explain_atomic_queue_head_even_when_requested_resource_is_free():
                     engine.scheduler_snapshot()["resources"]["b"]["owners"][0]["units"]
                     == 1
                 )
-                assert before == list(engine._resource_waiters.values())
+                assert before == [
+                    queue._heap for queue in engine._resource_waiters.values()
+                ]
             finally:
                 release.set()
             await asyncio.gather(owner.wait(1), first.wait(1), second.wait(1))
@@ -228,6 +230,14 @@ def test_explain_preserves_each_owner_for_multiple_blocked_claims(unrelated_reso
 
 
 def test_explain_uses_the_ready_heap_head_without_scanning_the_backlog(monkeypatch):
+    class HeadOnlyHeap(list):
+        def __iter__(self):
+            raise AssertionError("diagnostics scanned the ready queue")
+
+        def __getitem__(self, index):
+            assert index == 0
+            return super().__getitem__(index)
+
     async def scenario():
         entered, release = asyncio.Event(), asyncio.Event()
 
@@ -244,24 +254,21 @@ def test_explain_uses_the_ready_heap_head_without_scanning_the_backlog(monkeypat
                 run = engine.submit(Workflow(tuple(
                     Node("wait-{}".format(i), "hold") for i in range(100)
                 )))
-                before = list(engine._resource_waiters["arm"])
-                calls = 0
-                original = engine._is_ready
-
-                def count_readiness(entry):
-                    nonlocal calls
-                    calls += 1
-                    return original(entry)
-
-                monkeypatch.setattr(engine, "_is_ready", count_readiness)
-                explanation = run.explain("wait-99")
-                assert calls == 1
+                queue = engine._resource_waiters["arm"]
+                before = queue._heap
+                heap = HeadOnlyHeap(before)
+                with monkeypatch.context() as patch:
+                    patch.setattr(queue, "_heap", heap)
+                    explanation = run.explain("wait-99")
+                    resource = engine.scheduler_snapshot()["resources"]["arm"]
                 assert explanation["blockers"][-1] == {
                     "kind": "resource_queue",
                     "resource": "arm",
                     "ahead": run.operation_id("wait-0"),
                 }
-                assert engine._resource_waiters["arm"] == before
+                assert resource["waiting"] == 100
+                assert resource["next_operation"] == run.operation_id("wait-0")
+                assert heap == before
             finally:
                 release.set()
             await asyncio.gather(owner.wait(2), run.wait(2))

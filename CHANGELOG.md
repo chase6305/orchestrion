@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Store workflow dependency counts and successor lists only where edges exist.
+  Skip graph traversal allocation when leaf nodes complete.
+- Remove cancelled workflow nodes directly from dispatch and resource queues.
+  Group removals by queue, release cancelled definitions and bound heap growth.
+  Keep dispatch accounting coherent during feedback cleanup and journal failures.
+- Checkpoint accepted device tickets returned during native cancellation cleanup
+  so the adapter can request stop and confirm the device outcome. Preserve
+  matching final query results received during cancellation within the stop budget.
 - Bound workflow scheduling turns so eager action bursts yield to cancellation
   and timers; reuse the starting scheduler for reentrant follow-up submissions.
 - Retire completed graphs without scanning unrelated waiting adapters, and reuse

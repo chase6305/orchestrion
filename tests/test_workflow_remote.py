@@ -264,6 +264,80 @@ def test_late_submit_acknowledgement_during_timeout_cleanup_keeps_its_ticket():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("interruption", ["submit", "repeated", "timeout_cleanup"])
+@pytest.mark.parametrize(
+    "final_status", [OperationStatus.CANCELLED, OperationStatus.UNKNOWN]
+)
+def test_interrupted_submit_records_a_ticket_returned_during_cleanup(
+    tmp_path, interruption, final_status
+):
+    async def scenario():
+        draining, release = asyncio.Event(), asyncio.Event()
+        path = tmp_path / "cell.db"
+
+        class Backend(FakeBackend):
+            async def submit(self, operation_id, inputs):
+                self.submissions.append((operation_id, inputs))
+                self.submitted.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    draining.set()
+                    await release.wait()
+                    return "accepted-during-cancellation"
+
+            async def cancel(self, ticket):
+                assert ticket == "accepted-during-cancellation"
+                await super().cancel(ticket)
+
+        backend = Backend(final_status)
+        rpc_timeout = 0.02 if interruption == "timeout_cleanup" else 5
+        adapter = TicketAction(backend, rpc_timeout=rpc_timeout)
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [Action("remote", adapter, (ResourceClaim("arm"),))],
+                [Resource("arm")],
+                journal=journal,
+            ) as engine:
+                run = engine.submit(Workflow((Node("remote", "remote"),)))
+                operation_id = run.operation_id("remote")
+                try:
+                    await asyncio.wait_for(backend.submitted.wait(), 2)
+                    (worker,) = engine._workers
+                    if interruption != "timeout_cleanup":
+                        worker.cancel()
+                    await asyncio.wait_for(draining.wait(), 2)
+                    if interruption != "submit":
+                        worker.cancel()
+                        await asyncio.sleep(0)
+                    assert not run.done
+                    assert engine.scheduler_snapshot()["running_actions"] == 1
+                    assert engine.resource_snapshot()["resources"]["arm"]["used"] == 1
+                finally:
+                    release.set()
+
+                result = await run.wait(2)
+                expected = {
+                    "ticket": "accepted-during-cancellation",
+                    "operation_id": operation_id,
+                }
+                assert result.nodes["remote"].checkpoint == expected
+                record = journal.get_run(run.run_id)["nodes"][0]
+                assert record["checkpoint"] == expected
+                assert backend.submissions == [(operation_id, {})]
+                assert backend.cancels == backend.queries == 1
+                if final_status == OperationStatus.UNKNOWN:
+                    assert result.status == RunStatus.NEEDS_ATTENTION
+                    assert record["lease_active"]
+                    assert operation_id in engine.resource_snapshot()["quarantined"]
+                else:
+                    assert result.status == RunStatus.CANCELLED
+                    assert not record["lease_active"]
+                    assert engine.resource_snapshot()["resources"]["arm"]["used"] == 0
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.skipif(not hasattr(asyncio, "eager_task_factory"), reason="requires eager task support")
 def test_factory_failure_after_eager_submit_preserves_unknown_device_lease():
     async def scenario():
@@ -758,6 +832,63 @@ def test_stop_interrupts_slow_query_and_drains_it_before_sending_cancel():
             assert (await run.wait(1)).status == RunStatus.CANCELLED
             assert backend.cancels == 1
             assert not engine.resource_snapshot()["quarantined"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("interrupt", ["cooperative", "native", "during_cleanup"])
+@pytest.mark.parametrize("expire", [False, True])
+def test_interrupted_query_keeps_final_observation_within_stop_budget(interrupt, expire):
+    async def scenario():
+        entered, cleaning, release = (asyncio.Event() for _ in range(3))
+
+        class Backend(FakeBackend):
+            async def query(self, ticket):
+                self.queries += 1
+                if self.queries != 1:
+                    return OperationUpdate(ticket, OperationStatus.UNKNOWN)
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cleaning.set()
+                    await release.wait()
+                    return OperationUpdate(
+                        ticket, OperationStatus.SUCCEEDED, output={"applied": True}
+                    )
+
+        backend = Backend()
+        adapter = TicketAction(backend, stop_timeout=0.005 if expire else 5)
+        async with WorkflowEngine(
+            [Action("remote", adapter, (ResourceClaim("arm"),))],
+            [Resource("arm")],
+        ) as engine:
+            run = engine.submit(Workflow((Node("remote", "remote"),)))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                (worker,) = engine._workers
+                if interrupt == "native":
+                    worker.cancel()
+                else:
+                    assert run.cancel()
+                await asyncio.wait_for(cleaning.wait(), 1)
+                if interrupt == "during_cleanup":
+                    worker.cancel()
+                if expire:
+                    await asyncio.sleep(0.02)
+            finally:
+                release.set()
+            result = await run.wait(1)
+            node = result.nodes["remote"]
+            if expire:
+                assert result.status is RunStatus.NEEDS_ATTENTION
+                assert "stop confirmation deadline expired" in node.error
+            else:
+                assert result.status is RunStatus.CANCELLED
+                assert node.output == {"applied": True}
+            assert engine.resource_snapshot()["resources"]["arm"]["used"] == int(expire)
+            assert backend.cancels == 0
+            assert backend.queries == 1
 
     asyncio.run(scenario())
 

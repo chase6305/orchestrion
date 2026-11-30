@@ -14,6 +14,9 @@ def test_runtime_probe_finishes_without_leaving_background_tasks():
         assert all(row["total_seconds"] >= 0 for row in result["active_runs"])
         eager_supported = hasattr(asyncio, "eager_task_factory")
         assert result["cancellation"][0]["supported"] is eager_supported
+        queued = result["queued_cancellation"]
+        assert {row["shared_resource"] for row in queued} == {True, False}
+        assert all(row["cancelled_runs"] == 192 for row in queued)
         assert result["eager_completion"][0]["supported"] is eager_supported
         captured = result["scoped_checkpoint"]
         assert captured["sdk_snapshot_reads"] == 1

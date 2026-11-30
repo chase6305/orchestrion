@@ -125,13 +125,15 @@ class TicketAction:
 
         Drain both helper tasks before returning so that a completed adapter
         cannot leave transport work running outside the engine's accounting.
-        A result already available when stop arrives remains a valid observation.
+        A confirmed final observation can arrive while the read is draining.
         """
+        def request_stop():
+            context._request_cancel("adapter_interrupted")
+            on_stop()
+
         query = start_task(self._backend.query(ticket))
         if isinstance(query, AsyncFailure):
-            return await drain_start_failure(
-                query, on_cancel=lambda: context._request_cancel("adapter_interrupted")
-            )
+            return await drain_start_failure(query, on_cancel=request_stop)
         tasks = [query]
         result = None
         try:
@@ -159,18 +161,27 @@ class TicketAction:
         except (Exception, asyncio.CancelledError) as exc:
             result = AsyncFailure(exception_description(exc), type(exc))
             if isinstance(exc, asyncio.CancelledError):
-                context._request_cancel("adapter_interrupted")
+                request_stop()
         finally:
-            if await cancel_and_drain(
-                tasks, on_cancel=lambda: context._request_cancel("adapter_interrupted")
-            ):
+            if await cancel_and_drain(tasks, on_cancel=request_stop):
                 result = AsyncFailure("CancelledError: remote query cleanup interrupted", asyncio.CancelledError)
-        if (
-            isinstance(result, AsyncFailure)
-            and result.error_type is asyncio.TimeoutError
-            and not query.cancelled()
-        ):
-            return task_result(query)
+        interrupted = result is _QUERY_INTERRUPTED
+        if isinstance(result, AsyncFailure):
+            if result.error_type is asyncio.TimeoutError and not query.cancelled():
+                return task_result(query)
+            interrupted = result.cancelled
+        if interrupted and not query.cancelled():
+            observation = task_result(query)
+            if (
+                isinstance(observation, OperationUpdate)
+                and observation.ticket == ticket
+                and observation.status in (
+                    OperationStatus.SUCCEEDED,
+                    OperationStatus.FAILED,
+                    OperationStatus.CANCELLED,
+                )
+            ):
+                return observation
         return result
 
     async def __call__(self, context: ActionContext, inputs: Dict[str, Any]) -> Any:

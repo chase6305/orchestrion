@@ -265,6 +265,43 @@ def test_journal_failure_closes_admission_and_preserves_conservative_recovery(
     asyncio.run(restart())
 
 
+def test_journal_failure_unqueues_waiters_before_deferred_stop(tmp_path):
+    async def scenario():
+        entered = asyncio.Event()
+
+        async def hold(context, inputs):
+            entered.set()
+            await context.wait_cancelled()
+
+        claims = (ResourceClaim("arm"),)
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [Action("hold", hold, claims), Action("echo", echo, claims)],
+                [Resource("arm")],
+                journal=journal,
+            ) as engine:
+                owner = engine.submit(Workflow((Node("owner", "hold"),)))
+                await asyncio.wait_for(entered.wait(), 1)
+                workflow = Workflow((Node("waiter", "echo"),))
+                first, second = (engine.submit(workflow) for _ in range(2))
+                assert engine.scheduler_snapshot()["resources"]["arm"]["waiting"] == 2
+                with patch.object(
+                    journal, "_settle", side_effect=JournalError("disk full")
+                ):
+                    assert first.cancel()
+                assert second.cancel()
+                snapshot = engine.scheduler_snapshot()
+                assert snapshot["closed"] and snapshot["journal_error"]
+                arm = snapshot["resources"]["arm"]
+                assert arm["waiting"] == 0
+                assert arm["next_operation"] is None
+                assert arm["used"] == 1
+                await asyncio.gather(*(run.wait(1) for run in (owner, first, second)))
+                assert engine.resource_snapshot()["resources"]["arm"]["used"] == 0
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("queued_count", [0, 16])
 def test_failed_intent_stops_other_active_adapters_before_queued_device_io(
     tmp_path, queued_count

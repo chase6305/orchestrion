@@ -30,6 +30,7 @@ _TIMING_FIELDS = (
     "drain_seconds",
     "total_including_drain_seconds",
 )
+_QUEUED_CANCELLATIONS = 192
 
 
 async def _noop(context, inputs):
@@ -116,6 +117,44 @@ async def _cancel_burst(count):
         loop.set_task_factory(previous_factory)
         await engine.aclose(5)
         engine.prune_idempotency_keys(0)
+
+
+async def _cancel_queued_runs(count, *, shared_resource):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(context, inputs):
+        entered.set()
+        await release.wait()
+
+    claims = (ResourceClaim("arm"),) if shared_resource else ()
+    async with WorkflowEngine(
+        [Action("hold", hold, claims), Action("noop", _noop, claims)],
+        [Resource("arm")],
+        max_concurrency=1,
+        max_active_runs=_QUEUED_CANCELLATIONS + 2,
+        max_nodes_per_run=count,
+        max_events_per_run=10,
+    ) as engine:
+        engine.submit(Workflow((Node("owner", "hold"),)))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            backlog = engine.submit(
+                Workflow(tuple(Node(str(index), "noop") for index in range(count)))
+            )
+            workflow = Workflow((Node("discard", "noop", priority=-1),))
+            queued = [engine.submit(workflow) for _ in range(_QUEUED_CANCELLATIONS)]
+            start = time.perf_counter()
+            cancelled = sum(run.cancel() for run in queued)
+            elapsed = time.perf_counter() - start
+        finally:
+            release.set()
+        await backlog.wait(30)
+    return {
+        "backlog_nodes": count,
+        "shared_resource": shared_resource,
+        "cancelled_runs": cancelled,
+        "cancellation_seconds": elapsed,
+    }
 
 
 async def _checkpoint_capture():
@@ -225,7 +264,7 @@ async def _with_idle_runs(count, idle_runs, *, eager=False, deadline=False):
 
 async def benchmark(counts, payload_items, repeats, idle_runs):
     compilation, cancellation, active_runs = [], [], []
-    eager_completion = []
+    eager_completion, queued_cancellation = [], []
     for count in counts:
         for references in (False, True):
             compilation.append(_compilation(count, payload_items, references, repeats))
@@ -243,6 +282,16 @@ async def benchmark(counts, payload_items, repeats, idle_runs):
                 sample["calls_before_cancel"] for sample in samples
             )
         cancellation.append(row)
+        for shared_resource in (True, False):
+            samples = [
+                await _cancel_queued_runs(count, shared_resource=shared_resource)
+                for _ in range(repeats)
+            ]
+            row = dict(samples[0])
+            row["cancellation_seconds"] = statistics.median(
+                sample["cancellation_seconds"] for sample in samples
+            )
+            queued_cancellation.append(row)
         for deadline in (False, True):
             for held in (0, idle_runs):
                 samples = [
@@ -270,6 +319,7 @@ async def benchmark(counts, payload_items, repeats, idle_runs):
         "repeats": repeats,
         "compilation": compilation,
         "cancellation": cancellation,
+        "queued_cancellation": queued_cancellation,
         "active_runs": active_runs,
         "eager_completion": eager_completion,
         "scoped_checkpoint": await _checkpoint_capture(),

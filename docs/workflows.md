@@ -150,6 +150,8 @@ validation and caller wait timeouts retain their existing exception contracts.
 covers dependencies, resource queues and execution; `Node(timeout=...)` begins at
 execution. Expiry stops admission and requests cooperative cancellation. With
 `FAIL_FAST`, node expiry stops sibling admission before cleanup finishes.
+Cancelling a run removes its ready nodes directly from the relevant queues.
+Priority and arrival order still determine the next waiter for each resource.
 
 Claims stay held until adapters confirm completion. An unknown outcome records
 `UNKNOWN` and quarantines claims. Neither command acceptance nor cancellation
@@ -250,8 +252,10 @@ RPC helper tasks close rejected coroutines and drain accepted work before
 returning an error outcome, including when cancellation interrupts cleanup again.
 An unstarted submit task is a known failure with no device effects; a factory
 failure after submit started remains `UNKNOWN`. Accepted tickets returned during
-timeout cancellation cleanup are still checkpointed. A failed cancellation RPC
-can be retried idempotently while final device observations remain authoritative.
+timeout or native cancellation cleanup are checkpointed before stop confirmation.
+A final query observation can confirm stop when it matches the ticket and the
+transport finishes cleanup within the stop budget. A failed cancellation RPC can
+be retried idempotently.
 
 ## Composite capabilities
 
@@ -295,7 +299,9 @@ python -m examples.benchmark_workflow_runtime --counts 512 2048 --repeats 3
 It prints JSON with median validation/preview times for static inputs and output
 references, cancellation callback delay and cancellation processing time, graph
 execution with zero or 64 other waiting runs, with and without workflow deadlines,
-and the number of SDK feedback and checkpoint captures. It also measures eager
+and the number of SDK feedback and checkpoint captures. The queued cancellation
+probe measures cancelling 192 one-node runs while a larger graph waits for a
+shared resource or concurrency slot. It also measures eager
 graphs that run to completion without cancellation. Node construction is outside
 the validation measurements; graph submission and execution times are reported separately.
 Zero-waiter probes also report time through engine draining, including worker done

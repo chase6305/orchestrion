@@ -144,10 +144,10 @@ async def run_rpc(
             result = AsyncFailure("CancelledError: RPC cleanup interrupted", asyncio.CancelledError)
     if (
         isinstance(result, AsyncFailure)
-        and result.error_type is asyncio.TimeoutError
+        and (result.cancelled or result.error_type is asyncio.TimeoutError)
         and not task.cancelled()
     ):
-        # A transport can finish while acknowledging timeout cancellation. Its
-        # accepted ticket or final device observation must not be discarded.
+        # A transport can acknowledge a request as it drains. Preserve that
+        # result even when the caller's wait was cancelled.
         return task_result(task)
     return result
