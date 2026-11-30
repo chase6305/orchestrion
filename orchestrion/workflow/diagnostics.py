@@ -5,19 +5,8 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 from .model import NodeStatus, ResourceClaim
 
 if TYPE_CHECKING:
-    from .engine import WorkflowEngine, _ReadyEntry
+    from .engine import WorkflowEngine
     from .run import WorkflowRun
-
-
-def _queue_head(engine: "WorkflowEngine", resource: str) -> "Optional[_ReadyEntry]":
-    # Reading diagnostics must not compact queues or alter scheduling order.
-    waiters = engine._resource_waiters[resource]
-    if waiters and engine._is_ready(waiters[0]):
-        return waiters[0]
-    return min(
-        (entry for entry in waiters if engine._is_ready(entry)),
-        default=None,
-    )
 
 
 def _owners(
@@ -87,9 +76,9 @@ def explain_node(run: "WorkflowRun", node_id: str) -> Dict[str, Any]:
                         "owners": owners[claim.resource],
                     }
                 )
-            head = _queue_head(engine, claim.resource)
+            head = engine._resource_waiters[claim.resource].peek()
             if head is not None:
-                _, _, head_run, head_node = head
+                _, head_run, head_node = head
                 if head_run is not run or head_node.node.node_id != node_id:
                     blockers.append(
                         {
@@ -128,15 +117,14 @@ def scheduler_snapshot(engine: "WorkflowEngine") -> Dict[str, Any]:
     snapshot = engine.resource_snapshot()
     owners = _owners(engine)
     for name, resource in snapshot["resources"].items():
+        waiters = engine._resource_waiters[name]
         resource["owners"] = owners[name]
-        resource["waiting"] = sum(
-            engine._is_ready(entry) for entry in engine._resource_waiters[name]
-        )
-        head = _queue_head(engine, name)
+        resource["waiting"] = len(waiters)
+        head = waiters.peek()
         if head is None:
             resource["next_operation"] = None
         else:
-            _, _, head_run, head_node = head
+            _, head_run, head_node = head
             resource["next_operation"] = head_run.operation_id(head_node.node.node_id)
     counts = dict.fromkeys((status.value for status in NodeStatus), 0)
     for run in engine._runs.values():

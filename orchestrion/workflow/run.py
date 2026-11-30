@@ -23,6 +23,7 @@ from .model import (
     _snapshot,
     _timeout,
 )
+from .ready_queue import ReadyKey
 
 if TYPE_CHECKING:
     from .engine import WorkflowEngine
@@ -51,6 +52,7 @@ class WorkflowRun:
             item.node.node_id: len(item.dependencies) for item in compiled
         }
         self._successors = {node_id: [] for node_id in self._by_id}
+        self._ready_keys: Dict[str, ReadyKey] = {}
         for item in compiled:
             for dependency in item.dependencies:
                 self._successors[dependency].append(item.node.node_id)
@@ -86,6 +88,7 @@ class WorkflowRun:
         run._by_id = {}
         run._remaining_dependencies = {}
         run._successors = {}
+        run._ready_keys = {}
         run._unfinished = 0
         run._policy = FailurePolicy.FAIL_FAST
         run._results = {

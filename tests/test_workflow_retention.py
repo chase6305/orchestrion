@@ -6,7 +6,15 @@ import weakref
 
 import pytest
 
-from orchestrion.workflow import Action, Node, RunStatus, Workflow, WorkflowEngine
+from orchestrion.workflow import (
+    Action,
+    Node,
+    Resource,
+    ResourceClaim,
+    RunStatus,
+    Workflow,
+    WorkflowEngine,
+)
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -51,6 +59,63 @@ def test_scheduler_releases_completed_run_while_another_run_is_active(
             finally:
                 release.set()
                 await long_run.wait(1)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("shared_resource", [False, True])
+def test_cancelling_behind_the_queue_head_releases_runs_and_bounds_heap_growth(
+    shared_resource,
+):
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def hold(context, inputs):
+            entered.set()
+            await asyncio.wait_for(release.wait(), 3)
+
+        async def record(context, inputs):
+            calls.append(context.node_id)
+
+        claims = (ResourceClaim("arm"),) if shared_resource else ()
+        async with WorkflowEngine(
+            [Action("hold", hold, claims), Action("record", record, claims)],
+            [Resource("arm")],
+            max_concurrency=1,
+        ) as engine:
+            owner = engine.submit(Workflow((Node("owner", "hold"),)))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                keep = engine.submit(
+                    Workflow((
+                        Node("first", "record", priority=2),
+                        Node("second", "record", priority=2),
+                        Node("last", "record"),
+                    ))
+                )
+                workflow = Workflow((Node("discard", "record", priority=-1),))
+                references = []
+                for _ in range(100):
+                    discarded = engine.submit(workflow)
+                    references.append(weakref.ref(discarded))
+                    assert discarded.cancel()
+                assert (await discarded.wait(1)).status is RunStatus.CANCELLED
+                del discarded
+                gc.collect()
+                assert all(reference() is None for reference in references)
+                assert not calls
+                queue = (
+                    engine._resource_waiters["arm"]
+                    if shared_resource else engine._ready_heap
+                )
+                assert len(queue) == 3
+                assert len(queue._heap) <= 2 * len(queue) + 32
+            finally:
+                release.set()
+            assert (await keep.wait(1)).status is RunStatus.SUCCEEDED
+            await owner.wait(1)
+            assert calls == ["first", "second", "last"]
 
     asyncio.run(scenario())
 
