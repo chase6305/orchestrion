@@ -349,16 +349,32 @@ class WorkflowEngine:
         if self._closed:
             raise RuntimeError("WorkflowEngine is closed")
 
-    def _check_active_run_capacity(self) -> None:
-        if len(self._runs) >= self._max_active_runs:
-            # Eager follow-ups can arrive before the scheduler's next turn.
+    def _check_admission(
+        self, key: Optional[str] = None, fingerprint: Optional[str] = None
+    ) -> Optional[WorkflowRun]:
+        """Return a replay or check capacity after any reentrant cleanup."""
+        self._check_admission_open()
+        if len(self._runs) >= self._max_active_runs and key not in self._submissions:
+            # Retiring SDK inputs can close the engine or submit the same key.
             self._finish_completed_runs()
-            # Retiring inputs can invoke SDK finalizers that close the engine.
             self._check_admission_open()
+        if key is not None:
+            retained = self._submissions.get(key)
+            if retained is not None:
+                if retained[0] != fingerprint:
+                    raise ValueError(
+                        "idempotency_key already belongs to a different workflow"
+                    )
+                return retained[1]
+            if len(self._submissions) >= self._max_idempotency_keys:
+                raise RuntimeError(
+                    "max_idempotency_keys reached; explicitly prune completed keys"
+                )
         if len(self._runs) >= self._max_active_runs:
             raise RuntimeError(
                 "max_active_runs reached; wait for an active run to finish"
             )
+        return None
 
     def describe(self) -> Dict[str, Any]:
         """Return a side-effect-free capability catalog for planners and tooling."""
@@ -431,35 +447,28 @@ class WorkflowEngine:
         self._check_loop()
         # A completed task's callback may still be queued. Observe failure before
         # admitting another command or replacing the driver reference.
-        self._check_admission_open()
         if idempotency_key is not None:
+            self._check_admission_open()
             idempotency_key = _name(idempotency_key, "idempotency_key")
             if self._journal is not None:
                 _check_journal_text(idempotency_key, "idempotency_key")
-        compiled = None
-        fingerprint = None
-        if idempotency_key is not None:
-            compiled = self._compile(workflow)
-            self._check_admission_open()
-            fingerprint = submission_fingerprint(workflow, compiled)
-            retained = self._submissions.get(idempotency_key)
-            if retained is not None:
-                if retained[0] != fingerprint:
-                    raise ValueError(
-                        "idempotency_key already belongs to a different workflow"
-                    )
-                return retained[1]
-            if len(self._submissions) >= self._max_idempotency_keys:
-                raise RuntimeError(
-                    "max_idempotency_keys reached; explicitly prune completed keys"
-                )
-        self._check_active_run_capacity()
-        if compiled is None:
-            compiled = self._compile(workflow)
-            # A validator can invoke lifecycle APIs or submit follow-up work.
-            self._check_admission_open()
-            self._check_active_run_capacity()
+        else:
+            self._check_admission()
+        compiled = self._compile(workflow)
+        fingerprint = (
+            submission_fingerprint(workflow, compiled)
+            if idempotency_key is not None
+            else None
+        )
+        # Validators can submit work. Avoid building a second handle on replay.
+        replay = self._check_admission(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         run = WorkflowRun(self, workflow, compiled, idempotency_key)
+        # The loop's future factory can also reenter submit() during construction.
+        replay = self._check_admission(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         self._record_journal("_admit", run, compiled, fingerprint, strict=True)
         self._runs[run.run_id] = run
         self._idle.clear()

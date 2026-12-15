@@ -4,6 +4,7 @@ import asyncio
 import gc
 import json
 import weakref
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 
@@ -18,6 +19,7 @@ from orchestrion.workflow import (
     Resource,
     ResourceClaim,
     RunStatus,
+    SQLiteJournal,
     Workflow,
     WorkflowEngine,
     WorkflowRun,
@@ -54,6 +56,72 @@ def test_key_is_reserved_before_eager_action_start_and_reentrant_replay():
                 assert engine.submit(workflow, idempotency_key="cycle") is run
             finally:
                 loop.set_task_factory(original_factory)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("hook", ["retire", "future"])
+@pytest.mark.parametrize("request_kind", ["same", "different", "another_key"])
+def test_reentrant_submission_cannot_overwrite_a_key_or_exceed_retention(
+    tmp_path, monkeypatch, durable, hook, request_kind
+):
+    async def scenario():
+        inner, calls = [], []
+        graph = Workflow((Node("new", "record"),))
+
+        async def record(context, inputs):
+            calls.append(context.run_id)
+
+        def submit_inner():
+            inner.append(engine.submit(graph, idempotency_key="occupied"))
+
+        class SubmitOnRelease(str):
+            def __del__(self):
+                submit_inner()
+
+        storage = SQLiteJournal(tmp_path / "cell.db") if durable else nullcontext()
+        with storage as journal:
+            async with WorkflowEngine(
+                [Action("record", record)],
+                max_active_runs=2,
+                max_idempotency_keys=1,
+                journal=journal,
+            ) as engine:
+                if hook == "retire":
+                    # Cancellation queues both runs for retirement before the
+                    # scheduler gets a turn. The next submit releases the inputs.
+                    first = Node("old", "record", {"sdk": SubmitOnRelease("input")})
+                    old = engine.submit(Workflow((first,)))
+                    del first
+                    assert old.cancel()
+                    assert engine.submit(graph).cancel()
+                else:
+                    loop = asyncio.get_running_loop()
+                    original = loop.create_future
+
+                    def create_future():
+                        monkeypatch.setattr(loop, "create_future", original)
+                        submit_inner()
+                        return original()
+
+                    monkeypatch.setattr(loop, "create_future", create_future)
+
+                if request_kind == "same":
+                    replay = engine.submit(graph, idempotency_key="occupied")
+                    assert replay is inner[0]
+                elif request_kind == "different":
+                    changed = Workflow((Node("other", "record"),))
+                    with pytest.raises(ValueError, match="different workflow"):
+                        engine.submit(changed, idempotency_key="occupied")
+                else:
+                    with pytest.raises(RuntimeError, match="max_idempotency_keys"):
+                        engine.submit(graph, idempotency_key="another")
+                assert engine.get_run_by_key("occupied") is inner[0]
+                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 0
+                assert (await inner[0].wait(1)).status is RunStatus.SUCCEEDED
+                assert calls == [inner[0].run_id]
+                assert engine.prune_idempotency_keys(0) == 1
 
     asyncio.run(scenario())
 

@@ -212,9 +212,11 @@ temporary allocations for large graphs and preserves version 1 submission
 keys and nested workflow versions. A single large input still contributes its
 full encoded size.
 
-Admission rechecks closure and active-run capacity after preparing inputs, since
-custom validation can invoke lifecycle APIs or submit other work. Failed initial
-queue preparation rolls back admission and its key. If a task factory fails after
+Admission rechecks engine state, capacity and key ownership after validation,
+retiring completed runs and creating the new handle. If a cleanup callback
+submits the same key first, the original caller gets that handle for an
+identical workflow or a conflict for a changed one. Failed initial queue
+preparation rolls back admission and its key. If a task factory fails after
 starting work, the engine keeps the accepted handle, real worker and resource
 claims in accounting; a startup error cannot make an active operation's key
 available for resubmission.

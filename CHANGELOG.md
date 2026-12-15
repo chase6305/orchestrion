@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Respect keys claimed by a callback during workflow admission. Prevent
+  duplicate in-memory dispatch and SQLite key conflicts during run cleanup
+  and handle creation.
 - Capture dynamic output paths before admission and bind outputs directly
   into the bounded input copy. Stop at the first oversized binding.
 - Collect distinct output sources while copying workflow inputs. Skip a
