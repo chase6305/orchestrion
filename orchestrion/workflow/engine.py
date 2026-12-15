@@ -539,6 +539,14 @@ class WorkflowEngine:
     def _prunable_key_count(self) -> int:
         return len(self._submissions) - self._protected_key_count
 
+    def _allow_key_pruning(self, run: WorkflowRun) -> None:
+        # Completing the waiter can synchronously confirm the last operation
+        # and even reuse this key. Count each handle at most once.
+        if run._key_released:
+            return
+        run._key_released = True
+        self._protected_key_count -= 1
+
     def prune_idempotency_keys(self, keep_last: int = 1000) -> int:
         """Forget old settled submissions, explicitly allowing those keys to run again.
 
@@ -628,7 +636,7 @@ class WorkflowEngine:
         if not owner.remaining and run is not None:
             run._confirmations = None
             if run.idempotency_key is not None and run.done:
-                self._protected_key_count -= 1
+                self._allow_key_pruning(run)
         self._release(operation_id)
         if run is not None:
             run._emit(node_id, "reconciled", {"evidence": evidence})
@@ -980,7 +988,7 @@ class WorkflowEngine:
             run._confirmations.release_results()
         run._done.set_result(None)
         if run.idempotency_key is not None and run._confirmations is None:
-            self._protected_key_count -= 1
+            self._allow_key_pruning(run)
         if not self._runs:
             self._idle.set()
 

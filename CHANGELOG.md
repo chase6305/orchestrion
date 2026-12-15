@@ -22,7 +22,8 @@
   index to find unknown operations in wide workflows. Reuse selected IDs
   to avoid checking old reconciliation evidence twice on restart.
 - Report the count of prunable workflow keys without walking completed runs.
-  Skip the retained tail when pruning old keys.
+  Count a key once even when the final confirmation arrives inside its
+  completion callback. Skip the retained tail when pruning old keys.
 - Detach pruned submission keys together so handle cleanup can safely reuse a
   key from the same batch, including after a durable commit.
 - Capture the current action of a workflow node subclass before checking its

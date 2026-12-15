@@ -394,6 +394,55 @@ def test_pruning_preserves_active_and_each_unreconciled_operation():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("reuse", [False, True])
+def test_confirmation_during_completion_releases_only_the_original_key(
+    tmp_path, monkeypatch, durable, reuse
+):
+    async def scenario():
+        replacements = []
+        graph = Workflow((Node("n", "move"),))
+
+        async def move(context, inputs):
+            raise ExecutionUncertain("lost reply")
+
+        class ConfirmOnCompletion(asyncio.Future):
+            def set_result(self, result):
+                super().set_result(result)
+                engine.confirm_quiescent(first.operation_id("n"), evidence="idle")
+                if reuse:
+                    assert engine.prune_idempotency_keys(0) == 1
+                    replacements.append(engine.submit(graph, idempotency_key="once"))
+
+        storage = SQLiteJournal(tmp_path / "cell.db") if durable else nullcontext()
+        with storage as journal:
+            async with WorkflowEngine(
+                [Action("move", move)], journal=journal
+            ) as engine:
+                with monkeypatch.context() as hook:
+                    loop = asyncio.get_running_loop()
+                    hook.setattr(loop, "create_future", ConfirmOnCompletion)
+                    first = engine.submit(graph, idempotency_key="once")
+                await first.wait(1)
+                retained = first
+                if reuse:
+                    (retained,) = replacements
+                    assert retained is not first
+                    await retained.wait(1)
+                    keys = engine.scheduler_snapshot()["idempotency_keys"]
+                    assert keys["prunable"] == 0
+                    assert engine.prune_idempotency_keys(0) == 0
+                    engine.confirm_quiescent(
+                        retained.operation_id("n"), evidence="idle"
+                    )
+                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 1
+                assert engine.prune_idempotency_keys(1) == 0
+                assert engine.get_run_by_key("once") is retained
+                assert engine.prune_idempotency_keys(0) == 1
+
+    asyncio.run(scenario())
+
+
 def test_pruning_skips_protected_keys_and_stops_before_the_retained_tail(monkeypatch):
     checked = []
     eligible = WorkflowRun._key_prunable.fget

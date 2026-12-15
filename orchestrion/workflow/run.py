@@ -67,6 +67,7 @@ class WorkflowRun:
         self._engine = engine
         self._run_id = uuid.uuid4().hex
         self._idempotency_key = idempotency_key
+        self._key_released = False
         self._deadline = (
             None if workflow.timeout is None else engine._loop.time() + workflow.timeout
         )
@@ -112,6 +113,7 @@ class WorkflowRun:
         run._engine = engine
         run._run_id = record["run_id"]
         run._idempotency_key = record["idempotency_key"]
+        run._key_released = not record.get("leases")
         run._deadline = run._deadline_timer = None
         run._deadline_expired = False
         run._by_id = run._remaining_dependencies = _EMPTY_MAP
@@ -154,7 +156,7 @@ class WorkflowRun:
 
     @property
     def _key_prunable(self) -> bool:
-        return self.done and self._confirmations is None
+        return self._key_released
 
     def _hold_operations(self, count: int = 1) -> _PendingConfirmations:
         if self._confirmations is None:
