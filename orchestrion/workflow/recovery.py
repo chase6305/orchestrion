@@ -2,15 +2,32 @@
 
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 from .compiler import check_claims
 from .journal import JournalError, _has_reconciliation, _RecoveryUpdate
-from .model import NodeResult, NodeStatus, ResourceClaim, RunStatus, _name, _run_status
+from .model import (
+    NodeResult,
+    NodeStatus,
+    ResourceClaim,
+    RunStatus,
+    _name,
+    _operation_id,
+    _run_status,
+)
 from .run import WorkflowRun
 
 if TYPE_CHECKING:
     from .engine import WorkflowEngine
+
+
+@dataclass
+class _RecoveredLeases:
+    """An unkeyed run has no replay handle or in-memory readers after restart."""
+
+    run_id: str
+    _unreconciled: int
 
 
 def _restore_node(record: dict, node: dict) -> Optional[NodeResult]:
@@ -31,8 +48,6 @@ def _restore_node(record: dict, node: dict) -> Optional[NodeResult]:
     elif timestamp is not None or evidence is not None:
         raise JournalError("durable reconciliation has an inconsistent operation state")
     if active:
-        if "status_counts" in record:
-            raise JournalError("durable lease changed during recovery")
         if status not in (NodeStatus.RUNNING, NodeStatus.CANCELLING, NodeStatus.UNKNOWN):
             raise JournalError("durable lease has an inconsistent operation state")
         claims = tuple(
@@ -100,18 +115,19 @@ def restore_journal(engine: "WorkflowEngine") -> None:
     # Do not mutate the database until every unresolved claim is feasible.
     journal._recover(interrupted)
     interrupted.clear()
-    # Unkeyed runs without leases need no live handle after recovery.
     submissions, leases, quarantined = {}, {}, {}
     while records:
         record = records.popleft()
         operations = record.get("leases", ())
-        if "status_counts" in record:
-            continue
-        run = WorkflowRun._restore(engine, record)
-        if run.idempotency_key is not None:
+        if record["idempotency_key"] is None:
+            if not operations:
+                continue
+            run = _RecoveredLeases(record["run_id"], len(operations))
+        else:
+            run = WorkflowRun._restore(engine, record)
             submissions[run.idempotency_key] = (record["fingerprint"], run)
         for node_id, claims in operations:
-            operation_id = run.operation_id(node_id)
+            operation_id = _operation_id(run.run_id, node_id)
             leases[operation_id] = claims
             quarantined[operation_id] = (run, node_id)
     # Publish the fully reconstructed ownership map as one event-loop turn.

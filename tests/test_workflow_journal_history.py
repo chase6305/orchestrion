@@ -126,16 +126,16 @@ def test_interrupted_queue_recovers_in_groups_without_losing_a_late_lease(tmp_pa
             ) as build:
                 async with engine:
                     journal._db.set_trace_callback(None)
-                    # Retain the two nodes of the leased run and the keyed node.
-                    assert build.call_count == 3
+                    # Only the keyed node needs a retained result object.
+                    assert build.call_count == 1
                     updates = [s for s in statements if s.startswith("UPDATE nodes SET")]
                     # Two states in the active graph, one each in the two queues.
                     assert len(updates) == 4
                     operation = active.operation_id("first")
                     assert operation in engine.resource_snapshot()["quarantined"]
-                    assert journal.get_run(active.run_id)["nodes"][1]["checkpoint"] == {
-                        "ticket": "one"
-                    }
+                    active_nodes = journal.get_run(active.run_id)["nodes"]
+                    assert [n["status"] for n in active_nodes] == ["cancelled", "unknown"]
+                    assert active_nodes[1]["checkpoint"] == {"ticket": "one"}
                     result = await engine.get_run_by_key("keep").wait(1)
                     assert result.nodes["retained"].status == NodeStatus.CANCELLED
                     nodes = journal.get_run(queued.run_id)["nodes"]

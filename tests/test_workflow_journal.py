@@ -13,6 +13,7 @@ import pytest
 from orchestrion.workflow import (
     Action,
     ExecutionUncertain,
+    FailurePolicy,
     JournalError,
     JournalInUse,
     Node,
@@ -599,33 +600,50 @@ def test_recovery_rolls_back_if_a_required_update_is_ignored(tmp_path, table):
 @pytest.mark.parametrize("claims", [(), (ResourceClaim("arm"),)])
 def test_unknown_unkeyed_operation_is_restored_and_cannot_be_pruned(tmp_path, claims):
     path = tmp_path / "cell.db"
+    resources = [Resource("arm", 2)]
 
     async def first():
         async def lost(context, inputs):
+            context.checkpoint({"ticket": context.operation_id})
             raise ExecutionUncertain("disconnected")
 
         with SQLiteJournal(path) as journal:
             async with WorkflowEngine(
                 [Action("lost", lost, claims)],
-                [Resource("arm")],
+                resources,
                 journal=journal,
             ) as engine:
-                run = engine.submit(Workflow((Node("lost", "lost"),)))
+                run = engine.submit(
+                    Workflow(
+                        (Node("lost", "lost"), Node("other/2", "lost")),
+                        failure_policy=FailurePolicy.CONTINUE_INDEPENDENT,
+                    )
+                )
                 await run.wait(1)
                 assert journal.prune_completed_runs(0) == 0
-                return run.run_id
+                return run.run_id, run.operation_id("lost"), run.operation_id("other/2")
 
-    run_id = asyncio.run(first())
+    run_id, first_id, second_id = asyncio.run(first())
 
     async def restart():
         with SQLiteJournal(path, max_events_per_run=2) as journal:
-            async with WorkflowEngine([], [Resource("arm")], journal=journal) as engine:
-                assert engine.resource_snapshot()["quarantined"][run_id + "/lost"]
-                engine.confirm_quiescent(run_id + "/lost", evidence="manual inspection")
+            async with WorkflowEngine([], resources, journal=journal) as engine:
+                assert set(engine.resource_snapshot()["quarantined"]) == {
+                    first_id, second_id
+                }
+                engine.confirm_quiescent(first_id, evidence="manual inspection")
                 assert [event["kind"] for event in journal.events(run_id)] == [
                     "finished",
                     "reconciled",
                 ]
+                assert journal.prune_completed_runs(0) == 0
+                nodes = journal.get_run(run_id)["nodes"]
+                assert nodes[0]["reconciliation_evidence"] == "manual inspection"
+                assert nodes[1]["checkpoint"] == {"ticket": second_id}
+                assert nodes[1]["lease_active"]
+                engine.confirm_quiescent(second_id, evidence="verified second ticket")
+                assert not engine.resource_snapshot()["quarantined"]
+                assert not journal._event_counts
                 assert journal.prune_completed_runs(0) == 1
 
     asyncio.run(restart())

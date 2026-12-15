@@ -10,7 +10,7 @@ from collections import OrderedDict, deque
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from orchestrion.schema import CommandValidationError
 from orchestrion.utils.errors import exception_description as _error_text
@@ -50,7 +50,7 @@ from .model import (
     _timeout,
 )
 from .ready_queue import ReadyEntry, ReadyNode, ReadyQueue
-from .recovery import restore_journal
+from .recovery import _RecoveredLeases, restore_journal
 from .run import WorkflowRun
 
 # Limit one synchronous scheduling turn even when eager adapters finish inline.
@@ -152,7 +152,9 @@ class WorkflowEngine:
         self._submissions: Dict[str, Tuple[str, WorkflowRun]] = {}
         self._used = dict.fromkeys(self._resources, 0)
         self._leases: Dict[str, Tuple[ResourceClaim, ...]] = {}
-        self._quarantined: Dict[str, Tuple[WorkflowRun, str]] = {}
+        self._quarantined: Dict[
+            str, Tuple[Union[WorkflowRun, _RecoveredLeases], str]
+        ] = {}
         self._runs: Dict[str, WorkflowRun] = {}
         self._finished_runs: OrderedDict[str, RunStatus] = OrderedDict()
         self._workers = set()
@@ -578,15 +580,17 @@ class WorkflowEngine:
             raise RuntimeError(
                 "adapter is still draining; cannot release its resources"
             )
-        run, node_id = self._quarantined[operation_id]
-        last = run._unreconciled == 1 and not run._unfinished
+        owner, node_id = self._quarantined[operation_id]
+        run = owner if isinstance(owner, WorkflowRun) else None
+        last = owner._unreconciled == 1 and (run is None or not run._unfinished)
         self._record_journal(
-            "_reconcile", run.run_id, node_id, evidence, last, strict=True
+            "_reconcile", owner.run_id, node_id, evidence, last, strict=True
         )
         self._quarantined.pop(operation_id)
-        run._unreconciled -= 1
+        owner._unreconciled -= 1
         self._release(operation_id)
-        run._emit(node_id, "reconciled", {"evidence": evidence})
+        if run is not None:
+            run._emit(node_id, "reconciled", {"evidence": evidence})
         self._wake.set()
 
     async def aclose(self, timeout: Optional[float] = None) -> None:

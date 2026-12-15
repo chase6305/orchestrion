@@ -8,7 +8,8 @@
   duplicate JSON keys before they can hide occupied capacity or change a result
   on restart.
 - Recover interrupted nodes together by run and prior state, with one completion
-  timestamp per group. Avoid retaining unkeyed queued results without leases.
+  timestamp per group. Keep only outstanding lease information in memory for
+  restored unkeyed runs. All results remain available in the journal.
 - Add opt-in SQLite `result_batch_size` for concurrent successes in one run.
   The default remains one. Larger batches can leave more operations requiring
   reconciliation if the process exits before commit.

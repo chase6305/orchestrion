@@ -563,19 +563,9 @@ class SQLiteJournal:
     ) -> list:
         """Read headers and nodes in insertion order with two indexed queries."""
         if run_id is None:
-            # Unkeyed work without an active lease needs validation and a
-            # durable outcome, but no retained handle. Use the lease index
-            # before decoding rows so a later lease cannot hide earlier nodes.
-            fields = "runs.*"
-            if node_factory is not None:
-                fields += (
-                    ", CASE WHEN runs.idempotency_key IS NOT NULL THEN 1 "
-                    "ELSE EXISTS(SELECT 1 FROM nodes WHERE nodes.run_id=runs.run_id "
-                    "AND lease_active<>0) END AS retain_results"
-                )
             # Keep orphaned leases visible even if there are no run headers.
             headers = self._db.execute(
-                f"SELECT {fields} FROM ({_RECOVERY_IDS}) AS required "
+                f"SELECT runs.* FROM ({_RECOVERY_IDS}) AS required "
                 "LEFT JOIN runs ON runs.run_id=required.run_id ORDER BY runs.rowid"
             )
             predicate, params = f"run_id IN ({_RECOVERY_IDS})", ()
@@ -588,7 +578,9 @@ class SQLiteJournal:
                 raise JournalError("durable operation is missing its run")
             _name(row["run_id"], "run ID")
             record = dict(row, nodes=[])
-            if node_factory is not None and not record.pop("retain_results", True):
+            # Only keyed recovery needs a replayable handle. Public get_run()
+            # still returns every node, including those without a key.
+            if node_factory is not None and record["idempotency_key"] is None:
                 record["status_counts"] = Counter()
             records[row["run_id"]] = record
         if not records:
