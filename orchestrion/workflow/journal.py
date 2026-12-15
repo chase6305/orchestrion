@@ -14,7 +14,9 @@ import math
 import os
 import time
 import weakref
+from collections import Counter
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Union
 
@@ -38,7 +40,18 @@ _APPLICATION_ID = 0x4F524348
 _VERSION = 1
 _MAX_ROWID = (1 << 63) - 1
 _ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"), ensure_ascii=True)
-_NodeFactory = Callable[[dict, dict], NodeResult]
+_NodeFactory = Callable[[dict, dict], Optional[NodeResult]]
+
+
+@dataclass
+class _RecoveryUpdate:
+    """Every interrupted node with this prior state gets the same transition."""
+
+    status: NodeStatus
+    error: str
+    finished_at: float
+    count: int = 0
+
 
 # Keep Python functions out of the on-disk indexes so existing v1 writers can
 # still use the database. Recovery and pruning share the same protected IDs.
@@ -513,9 +526,19 @@ class SQLiteJournal:
     ) -> list:
         """Read headers and nodes in insertion order with two indexed queries."""
         if run_id is None:
+            # Unkeyed work without an active lease needs validation and a
+            # durable outcome, but no retained handle. Use the lease index
+            # before decoding rows so a later lease cannot hide earlier nodes.
+            fields = "runs.*"
+            if node_factory is not None:
+                fields += (
+                    ", CASE WHEN runs.idempotency_key IS NOT NULL THEN 1 "
+                    "ELSE EXISTS(SELECT 1 FROM nodes WHERE nodes.run_id=runs.run_id "
+                    "AND lease_active<>0) END AS retain_results"
+                )
             # Keep orphaned leases visible even if there are no run headers.
             headers = self._db.execute(
-                f"SELECT runs.* FROM ({_RECOVERY_IDS}) AS required "
+                f"SELECT {fields} FROM ({_RECOVERY_IDS}) AS required "
                 "LEFT JOIN runs ON runs.run_id=required.run_id ORDER BY runs.rowid"
             )
             predicate, params = f"run_id IN ({_RECOVERY_IDS})", ()
@@ -527,7 +550,10 @@ class SQLiteJournal:
             if row["run_id"] is None:
                 raise JournalError("durable operation is missing its run")
             _name(row["run_id"], "run ID")
-            records[row["run_id"]] = dict(row, nodes=[])
+            record = dict(row, nodes=[])
+            if node_factory is not None and not record.pop("retain_results", True):
+                record["status_counts"] = Counter()
+            records[row["run_id"]] = record
         if not records:
             return []
         # Sort only integer row IDs, not potentially large output/checkpoint
@@ -541,19 +567,26 @@ class SQLiteJournal:
         # Repeated immutable capability names can outlive this read in many
         # retained handles. Keep the lookup table local to this batch.
         labels = {}
+        encoded_claims = decoded_claims = None
         for row in rows:
             node = dict(zip(columns, row))
             record = records.get(node["run_id"])
             if record is None:
                 raise JournalError("durable operation is missing its run")
             node["run_id"] = record["run_id"]
-            action = node["action"]
-            node["action"] = labels.setdefault(action, action)
-            version = node["action_version"]
-            if version is not None:
-                node["action_version"] = labels.setdefault(version, version)
+            if "status_counts" not in record:
+                action = node["action"]
+                node["action"] = labels.setdefault(action, action)
+                version = node["action_version"]
+                if version is not None:
+                    node["action_version"] = labels.setdefault(version, version)
             node["output"] = _read_json(node["output"])
-            node["claims"] = _read_json(node["claims"])
+            # Only recovery consumes claims read-only. Public records must
+            # always get independent dictionaries, including adjacent copies.
+            if node_factory is None or node["claims"] != encoded_claims:
+                encoded_claims = node["claims"]
+                decoded_claims = _read_json(encoded_claims)
+            node["claims"] = decoded_claims
             node["checkpoint"] = _read_json(node["checkpoint"])
             if node["lease_active"] not in (0, 1):
                 raise JournalError("durable operation has an invalid lease flag")
@@ -562,32 +595,42 @@ class SQLiteJournal:
             # still return independent dictionaries with all audit fields.
             if node_factory is not None:
                 node = node_factory(record, node)
+                if node is None:
+                    continue
             record["nodes"].append(node)
         for run_id, record in records.items():
-            if len(record["nodes"]) != record["node_count"]:
+            count = (
+                sum(record["status_counts"].values())
+                if "status_counts" in record
+                else len(record["nodes"])
+            )
+            if count != record["node_count"]:
                 raise JournalError(
                     "durable run has missing operation records: " + run_id
                 )
         return list(records.values())
 
     def _recover(
-        self, interrupted: Sequence[tuple[str, RunStatus, Sequence[NodeResult]]]
+        self, interrupted: Sequence[tuple[str, RunStatus, Dict[str, _RecoveryUpdate]]]
     ) -> None:
         """Commit interrupted runs after the engine validates all leases."""
         if not interrupted:
             return
         with self._transaction() as db:
             for run_id, status, updates in interrupted:
-                if updates:
-                    cursor = db.executemany(
+                for previous, update in updates.items():
+                    cursor = db.execute(
                         "UPDATE nodes SET status=?, error=?, finished_at=? "
-                        "WHERE run_id=? AND node_id=?",
+                        "WHERE run_id=? AND status=?",
                         (
-                            (n.status.value, n.error, n.finished_at, run_id, n.node_id)
-                            for n in updates
+                            update.status.value,
+                            update.error,
+                            update.finished_at,
+                            run_id,
+                            previous,
                         ),
                     )
-                    if cursor.rowcount != len(updates):
+                    if cursor.rowcount != update.count:
                         raise JournalError("missing durable operation during recovery")
                 cursor = db.execute(
                     "UPDATE runs SET status=?, finished_at=? WHERE run_id=?",

@@ -2,10 +2,10 @@
 
 import time
 from collections import deque
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 from .compiler import check_claims
-from .journal import JournalError, _has_reconciliation
+from .journal import JournalError, _has_reconciliation, _RecoveryUpdate
 from .model import NodeResult, NodeStatus, ResourceClaim, RunStatus, _name, _run_status
 from .run import WorkflowRun
 
@@ -13,8 +13,8 @@ if TYPE_CHECKING:
     from .engine import WorkflowEngine
 
 
-def _restore_node(record: dict, node: dict) -> NodeResult:
-    """Validate one row and retain only the result and any outstanding claim."""
+def _restore_node(record: dict, node: dict) -> Optional[NodeResult]:
+    """Validate every row. Only retained handles need complete result objects."""
     _name(node["node_id"], "node ID")
     status = NodeStatus(node["status"])
     active = node["lease_active"]
@@ -31,6 +31,8 @@ def _restore_node(record: dict, node: dict) -> NodeResult:
     elif timestamp is not None or evidence is not None:
         raise JournalError("durable reconciliation has an inconsistent operation state")
     if active:
+        if "status_counts" in record:
+            raise JournalError("durable lease changed during recovery")
         if status not in (NodeStatus.RUNNING, NodeStatus.CANCELLING, NodeStatus.UNKNOWN):
             raise JournalError("durable lease has an inconsistent operation state")
         if not isinstance(node["claims"], dict):
@@ -40,14 +42,25 @@ def _restore_node(record: dict, node: dict) -> NodeResult:
         )
         record.setdefault("leases", []).append((node["node_id"], claims))
     if interrupted:
-        status = NodeStatus.UNKNOWN if active else NodeStatus.CANCELLED
-        node["error"] = (
-            "process interrupted; device result requires reconciliation"
-            if active
-            else "process interrupted before dispatch"
-        )
-        node["finished_at"] = time.time()
-    result = NodeResult(
+        updates = record.setdefault("updates", {})
+        previous = node["status"]
+        update = updates.get(previous)
+        if update is None:
+            update = updates[previous] = _RecoveryUpdate(
+                NodeStatus.UNKNOWN if active else NodeStatus.CANCELLED,
+                "process interrupted; device result requires reconciliation"
+                if active
+                else "process interrupted before dispatch",
+                time.time(),
+            )
+        update.count += 1
+        status = update.status
+        node["error"] = update.error
+        node["finished_at"] = update.finished_at
+    if "status_counts" in record:
+        record["status_counts"][status] += 1
+        return None
+    return NodeResult(
         node_id=node["node_id"],
         action=node["action"],
         status=status,
@@ -59,9 +72,6 @@ def _restore_node(record: dict, node: dict) -> NodeResult:
         checkpoint=node["checkpoint"],
         action_version=node["action_version"],
     )
-    if interrupted:
-        record.setdefault("updates", []).append(result)
-    return result
 
 
 def restore_journal(engine: "WorkflowEngine") -> None:
@@ -71,10 +81,15 @@ def restore_journal(engine: "WorkflowEngine") -> None:
     interrupted = []
     for record in records:
         run_status = RunStatus(record["status"])
-        outcome = _run_status({node.status for node in record["nodes"]})
+        statuses = (
+            set(record["status_counts"])
+            if "status_counts" in record
+            else {node.status for node in record["nodes"]}
+        )
+        outcome = _run_status(statuses)
         if record["finished_at"] is None:
             record["status"] = outcome.value
-            interrupted.append((record["run_id"], outcome, record.pop("updates", ())))
+            interrupted.append((record["run_id"], outcome, record.pop("updates", {})))
         elif run_status != outcome:
             raise JournalError("durable run outcome disagrees with its operations")
         for _, claims in record.get("leases", ()):
@@ -87,12 +102,12 @@ def restore_journal(engine: "WorkflowEngine") -> None:
     # Do not mutate the database until every unresolved claim is feasible.
     journal._recover(interrupted)
     interrupted.clear()
-    # Unkeyed, never-dispatched runs only need their cancellation committed.
+    # Unkeyed runs without leases need no live handle after recovery.
     submissions, leases, quarantined = {}, {}, {}
     while records:
         record = records.popleft()
         operations = record.get("leases", ())
-        if record["idempotency_key"] is None and not operations:
+        if "status_counts" in record:
             continue
         run = WorkflowRun._restore(engine, record)
         if run.idempotency_key is not None:

@@ -268,6 +268,10 @@ The first open of an older version 1 journal builds two partial indexes. Allow
 time for a one-time scan of the runs and nodes tables. The file stays at version
 1. Later restarts read retained runs and their nodes in two queries, preserving
 submission order for key pruning and node order for restored results.
+Recovery validates each node before writing. For an unkeyed run without an
+active lease, it counts outcomes without retaining the individual results in
+memory. The journal still stores every result. Interrupted nodes in the same
+run that shared a prior state receive the same recovery completion timestamp.
 On restored handles, `run.events()` builds the requested `recovered` events
 from the terminal results. They share the timestamp of that run's recovery.
 Later reconciliation events continue the sequence and count toward the same

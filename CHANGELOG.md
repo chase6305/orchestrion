@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recover interrupted nodes together by run and prior state, with one completion
+  timestamp per group. Avoid retaining unkeyed queued results without leases.
 - Add opt-in SQLite `result_batch_size` for concurrent successes in one run.
   The default remains one. Larger batches can leave more operations requiring
   reconciliation if the process exits before commit.

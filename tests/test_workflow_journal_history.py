@@ -7,12 +7,14 @@ from unittest.mock import patch
 import pytest
 
 import orchestrion.workflow.journal as journal_module
+import orchestrion.workflow.recovery as recovery_module
 from orchestrion.workflow import (
     Action,
     ExecutionUncertain,
     FailurePolicy,
     JournalError,
     Node,
+    NodeStatus,
     Resource,
     ResourceClaim,
     RunStatus,
@@ -25,6 +27,69 @@ from orchestrion.workflow import (
 
 async def echo(context, inputs):
     return inputs
+
+
+def test_interrupted_queue_recovers_in_groups_without_losing_a_late_lease(tmp_path):
+    path = tmp_path / "cell.db"
+    resources = [Resource("arm")]
+    calls = []
+
+    async def record(context, inputs):
+        calls.append(context.node_id)
+        context.checkpoint({"ticket": "one"})
+
+    async def scenario():
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [Action("work", record, (ResourceClaim("arm"),))],
+                resources,
+                max_concurrency=1,
+                journal=journal,
+            ) as engine:
+                # Leave one intent after an unstarted node in insertion order.
+                with patch.object(journal, "_settle", side_effect=JournalError("stop")):
+                    nodes = (Node("later", "work"), Node("first", "work", priority=2))
+                    active = engine.submit(Workflow(nodes))
+                    queued = engine.submit(
+                        Workflow(tuple(Node(str(i), "work") for i in range(32)))
+                    )
+                    keyed = engine.submit(
+                        Workflow((Node("retained", "work"),)), idempotency_key="keep"
+                    )
+                    await asyncio.gather(*(r.wait(2) for r in (active, queued, keyed)))
+                assert calls == ["first"]
+
+        with SQLiteJournal(path) as journal:
+            statements = []
+            journal._db.set_trace_callback(statements.append)
+            engine = WorkflowEngine([], resources, journal=journal)
+            with patch.object(
+                recovery_module, "NodeResult", wraps=recovery_module.NodeResult
+            ) as build:
+                async with engine:
+                    journal._db.set_trace_callback(None)
+                    # Retain the two nodes of the leased run and the keyed node.
+                    assert build.call_count == 3
+                    updates = [s for s in statements if s.startswith("UPDATE nodes SET")]
+                    # Two states in the active graph, one each in the two queues.
+                    assert len(updates) == 4
+                    operation = active.operation_id("first")
+                    assert operation in engine.resource_snapshot()["quarantined"]
+                    assert journal.get_run(active.run_id)["nodes"][1]["checkpoint"] == {
+                        "ticket": "one"
+                    }
+                    result = await engine.get_run_by_key("keep").wait(1)
+                    assert result.nodes["retained"].status == NodeStatus.CANCELLED
+                    nodes = journal.get_run(queued.run_id)["nodes"]
+                    assert len(nodes) == 32
+                    assert all(n["status"] == "cancelled" for n in nodes)
+                    nodes[0]["claims"].clear()
+                    assert nodes[1]["claims"] == {"arm": 1}
+                    assert journal.prune_completed_runs(0) == 1
+                    engine.confirm_quiescent(operation, evidence="controller stopped")
+                    assert journal.prune_completed_runs(0) == 1
+
+    asyncio.run(scenario())
 
 
 def test_admission_reuses_action_claims_without_losing_node_overrides(tmp_path):
