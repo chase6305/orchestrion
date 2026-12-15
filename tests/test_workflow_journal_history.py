@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+from collections import UserString
 from unittest.mock import patch
 
 import pytest
@@ -29,6 +30,21 @@ from orchestrion.workflow import (
 
 async def echo(context, inputs):
     return inputs
+
+
+def test_policy_and_journal_mode_use_the_underlying_text(tmp_path):
+    class Setting(str):
+        def __hash__(self):
+            raise AssertionError("custom hash used to select a policy")
+
+        def __eq__(self, other):
+            raise AssertionError("custom comparison used to select a policy")
+
+    workflow = Workflow((Node("n", "echo"),), failure_policy=Setting("fail_fast"))
+    assert workflow.failure_policy is FailurePolicy.FAIL_FAST
+    with SQLiteJournal(tmp_path / "cell.db", journal_mode=Setting("delete")) as journal:
+        assert journal.journal_mode == "delete"
+        assert journal.synchronous == 3
 
 
 def test_json_aliases_cannot_overwrite_a_field_or_hide_a_claim():
@@ -636,10 +652,14 @@ def test_sqlite_adapters_cannot_rewrite_operation_identity_or_evidence(tmp_path)
                 )
                 assert (await run.wait(2)).status is RunStatus.NEEDS_ATTENTION
                 operation = run.operation_id("lift/1")
+                with pytest.raises(KeyError):
+                    engine.confirm_quiescent(UserString(operation), evidence="idle")
                 with pytest.raises(ValueError, match="quiescence evidence"):
                     engine.confirm_quiescent(operation, evidence=Label(" \t "))
                 assert operation in engine.resource_snapshot()["quarantined"]
-                engine.confirm_quiescent(operation, evidence=Label("verified idle"))
+                engine.confirm_quiescent(
+                    Label(operation), evidence=Label("verified idle")
+                )
                 node = journal.get_run(Label(run.run_id))["nodes"][0]
                 assert node["reconciliation_evidence"] == "verified idle"
                 assert journal.events(Label(run.run_id))[-1]["detail"] == {

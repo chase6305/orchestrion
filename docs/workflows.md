@@ -220,7 +220,9 @@ participate in submission identity; handler implementations are not hashed.
 The engine uses the underlying text of string subclasses for submission keys,
 node IDs and references, resource names, action names and versions, and
 reconciliation evidence. A custom SQLite adapter on a subclass can no longer
-change these values on disk.
+change these values on disk. Failure policies and journal modes also use the
+underlying text. Pass the string returned by `run.operation_id(node_id)`
+when confirming an operation.
 
 The submission key and fingerprint must either both be absent or both be
 nonblank text. An invalid pair blocks recovery and remains protected from
@@ -328,8 +330,10 @@ bind `TicketAction(backend)` as the action handler. It sends
 automatically. Lost submit responses, unavailable results and missing stop
 confirmation become `UNKNOWN`. Tickets use the same plain text for checkpoints,
 queries, cancellation and receipt matching. A blank ticket or a final receipt
-for a different ticket cannot release the lease. Action and operation errors
-also retain their underlying text across journal writes.
+for a different ticket cannot release the lease. The engine reads action and
+operation status labels as plain text before looking up the corresponding enum.
+An SDK's custom equality check cannot turn `unknown` into `succeeded`.
+Error messages retain their underlying text across journal writes.
 Backend I/O must be bounded. Checkpoints replace previous metadata and have a
 64 KiB compact ASCII JSON limit. A draining adapter
 can persist a late ticket without changing the outcome or releasing its lease.

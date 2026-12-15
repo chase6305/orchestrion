@@ -296,7 +296,9 @@ class Workflow:
         object.__setattr__(self, "nodes", tuple(self.nodes))
         if not self.nodes or any(not isinstance(node, Node) for node in self.nodes):
             raise ValueError("workflow requires at least one Node")
-        object.__setattr__(self, "failure_policy", FailurePolicy(self.failure_policy))
+        if type(self.failure_policy) is not FailurePolicy:
+            policy = FailurePolicy(_name(self.failure_policy, "failure policy"))
+            object.__setattr__(self, "failure_policy", policy)
         if self.timeout is not None:
             object.__setattr__(self, "timeout", _timeout(self.timeout))
 
@@ -363,7 +365,11 @@ class ActionOutcome:
     error: Optional[str] = None
 
     def __post_init__(self) -> None:
-        status = NodeStatus(self.status)
+        # Enum lookup uses the input's hash and equality. An SDK must not be
+        # able to reinterpret the text "unknown" as a confirmed outcome.
+        status = self.status
+        if type(status) is not NodeStatus:
+            status = NodeStatus(_name(status, "action status"))
         if status not in (
             NodeStatus.SUCCEEDED,
             NodeStatus.FAILED,

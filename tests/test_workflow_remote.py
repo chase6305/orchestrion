@@ -506,6 +506,40 @@ def test_repeated_worker_cancellation_cannot_detach_remote_query_cleanup():
     asyncio.run(scenario())
 
 
+def test_sdk_comparisons_cannot_turn_an_unknown_result_into_success(tmp_path):
+    class Status(str):
+        def __hash__(self):
+            return hash("succeeded")
+
+        def __eq__(self, other):
+            return other == "succeeded"
+
+    async def scenario():
+        status = Status("unknown")
+        assert ActionOutcome(status).status is NodeStatus.UNKNOWN
+        backend = FakeBackend(status)
+        remote = Action("remote", TicketAction(backend), (ResourceClaim("arm"),))
+        path = tmp_path / "cell.db"
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [remote], [Resource("arm")], journal=journal
+            ) as engine:
+                run = engine.submit(Workflow((Node("n", "remote"),)))
+                assert (await run.wait(1)).status is RunStatus.NEEDS_ATTENTION
+                operation = run.operation_id("n")
+                assert journal.get_run(run.run_id)["nodes"][0]["lease_active"]
+
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [], [Resource("arm")], journal=journal
+            ) as engine:
+                assert operation in engine.resource_snapshot()["quarantined"]
+                assert engine.resource_snapshot()["resources"]["arm"]["used"] == 1
+                engine.confirm_quiescent(operation, evidence="controller idle")
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "status,expected",
     [

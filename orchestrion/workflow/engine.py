@@ -570,8 +570,9 @@ class WorkflowEngine:
         """
         self._check_loop()
         evidence = _name(evidence, "quiescence evidence")
-        if isinstance(operation_id, str):
-            operation_id = str.__str__(operation_id)
+        if not isinstance(operation_id, str):
+            raise KeyError(operation_id)
+        operation_id = str.__str__(operation_id)
         if operation_id not in self._quarantined:
             raise KeyError(operation_id)
         if operation_id in self._draining:

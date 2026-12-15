@@ -51,7 +51,9 @@ class OperationUpdate:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "ticket", _name(self.ticket, "operation ticket"))
-        object.__setattr__(self, "status", OperationStatus(self.status))
+        if type(self.status) is not OperationStatus:
+            status = OperationStatus(_name(self.status, "operation status"))
+            object.__setattr__(self, "status", status)
         object.__setattr__(self, "output", _snapshot(self.output))
         object.__setattr__(self, "feedback", _snapshot(self.feedback))
         if self.error is not None:

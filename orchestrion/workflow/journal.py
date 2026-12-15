@@ -203,11 +203,8 @@ class SQLiteJournal:
         _positive_int(max_events_per_run, "max_events_per_run")
         _positive_int(result_batch_size, "result_batch_size")
         self._result_batch_size = int.__int__(result_batch_size)
-        if not isinstance(journal_mode, str) or journal_mode not in {
-            "auto",
-            "wal",
-            "delete",
-        }:
+        journal_mode = _name(journal_mode, "journal_mode")
+        if journal_mode not in {"auto", "wal", "delete"}:
             raise ValueError("journal_mode must be auto, wal or delete")
         wal_supported = _wal_reset_fixed(sqlite3.sqlite_version_info)
         if journal_mode == "wal" and not wal_supported:
