@@ -14,14 +14,17 @@ _SURROGATE_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
 
 def _json_text(value: str) -> str:
     """Match JSON decoding of surrogate pairs while preserving lone surrogates."""
-    if not str.isascii(value) and _SURROGATE_PAIR.search(value):
+    # Surrogates are never printable. Keep ordinary Unicode off the regex path.
+    if not str.isprintable(value) and _SURROGATE_PAIR.search(value):
         return loads(encode_basestring_ascii(value))
     return value
 
 
 def _json_key(value: str) -> str:
     """Use the same field name for dictionary lookup and durable JSON."""
-    return _json_text(value if type(value) is str else str.__str__(value))
+    if type(value) is not str:
+        value = str.__str__(value)
+    return value if value.isascii() else _json_text(value)
 
 
 def _name(value: str, label: str) -> str:
@@ -132,7 +135,7 @@ def _snapshot(
         if value is None or isinstance(value, int):
             return value
         if isinstance(value, str):
-            return _json_text(value)
+            return value if str.isascii(value) else _json_text(value)
     ancestors = set()
 
     if max_bytes is not None:
@@ -180,7 +183,7 @@ def _snapshot(
         if isinstance(item, str):
             if max_bytes is not None:
                 scalar(item)
-            return _json_text(item)
+            return item if str.isascii(item) else _json_text(item)
         if isinstance(item, float) and math.isfinite(item):
             if max_bytes is not None:
                 scalar(item)

@@ -108,6 +108,11 @@ def test_string_subclass_hooks_do_not_affect_json_budget(text):
         def __str__(self):
             raise AssertionError("custom string conversion must not be used")
 
+        def isascii(self):
+            raise AssertionError("custom character classification must not be used")
+
+        isprintable = isascii
+
     payload = {Text("key"): Text(text)}
     size = len(json.dumps({"key": text}, ensure_ascii=True, separators=(",", ":")))
     assert _snapshot(payload, max_bytes=size) == payload
