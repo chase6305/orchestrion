@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from json import loads
 from json.encoder import encode_basestring_ascii
-from typing import Any, Dict, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 from urllib.parse import quote
 
 _SURROGATE_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
@@ -128,7 +128,11 @@ _REFERENCE_BYTES = len('{"$output":{"node_id":"","path":[]}}') - 2
 
 
 def _snapshot(
-    value: Any, *, references: bool = False, max_bytes: Optional[int] = None
+    value: Any,
+    *,
+    references: bool = False,
+    max_bytes: Optional[int] = None,
+    resolve_reference: Optional[Callable[[OutputRef], Any]] = None,
 ) -> Any:
     """Copy finite JSON without deepcopy hooks; reject cycles and nonfinite data."""
     if max_bytes is None:
@@ -175,7 +179,7 @@ def _snapshot(
                 # visit() only passes finite floats through this branch.
                 charge(len(float.__repr__(item)))
 
-    def visit(item: Any) -> Any:
+    def visit(item: Any, resolve) -> Any:
         if item is None or isinstance(item, int):
             if max_bytes is not None:
                 scalar(item)
@@ -188,7 +192,11 @@ def _snapshot(
             if max_bytes is not None:
                 scalar(item)
             return item
-        if references and isinstance(item, OutputRef):
+        if (references or resolve is not None) and isinstance(item, OutputRef):
+            if resolve is not None:
+                # Only the template may contain bindings. Visit the selected
+                # output as ordinary data, charging the same running budget.
+                return visit(resolve(item), None)
             if max_bytes is not None:
                 # The constructor already normalizes the path to a tuple of scalars.
                 charge(_REFERENCE_BYTES + max(0, len(item.path) - 1))
@@ -217,9 +225,9 @@ def _snapshot(
                         key = _json_key(key)
                         if key in result:
                             raise ValueError("duplicate JSON object key")
-                        result[key] = visit(child)
+                        result[key] = visit(child, resolve)
                 else:
-                    result = [visit(child) for child in item]
+                    result = [visit(child, resolve) for child in item]
                 # Count separators from copied entries, not subclass lengths.
                 if max_bytes is not None and len(result) > 1:
                     charge(len(result) - 1)
@@ -229,7 +237,7 @@ def _snapshot(
         raise TypeError("workflow data must be finite JSON values or input OutputRefs")
 
     try:
-        return visit(value)
+        return visit(value, resolve_reference)
     finally:
         # Break the recursive closure's cycle between node snapshots.
         visit = None

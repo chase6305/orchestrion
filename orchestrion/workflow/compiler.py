@@ -186,40 +186,43 @@ def resolve_inputs(
     value: Any, outputs: Mapping[str, Any], *, max_bytes: Optional[int] = None
 ) -> Any:
     """Isolate every binding before a schema or handler can mutate it."""
-    # With a budget, borrow the engine's outputs until the bounded snapshot.
-    # Copying each reference first could expand a small template many times
-    # over its limit before we had a chance to reject it.
-    inputs = _bind_inputs(value, outputs, copy_outputs=max_bytes is None)
-    return inputs if max_bytes is None else _snapshot(inputs, max_bytes=max_bytes)
+    if max_bytes is not None:
+        return _snapshot(
+            value,
+            max_bytes=max_bytes,
+            resolve_reference=lambda ref: _read_output(ref, outputs),
+        )
+    return _bind_inputs(value, outputs)
 
 
-def _bind_inputs(value: Any, outputs: Mapping[str, Any], copy_outputs: bool) -> Any:
+def _read_output(reference: OutputRef, outputs: Mapping[str, Any]) -> Any:
+    result = outputs[reference.node_id]
+    for index, part in enumerate(reference.path):
+        try:
+            if isinstance(part, str) and isinstance(result, dict):
+                result = result[part]
+            elif isinstance(part, int) and isinstance(result, list):
+                result = result[part]
+            else:
+                raise ValueError("output path type mismatch")
+        except (KeyError, IndexError, ValueError) as exc:
+            # Keep exception categories compatible while identifying the
+            # upstream node and the first path component that failed.
+            raise type(exc)(
+                "cannot resolve output from node {!r} at path {!r}: {}".format(
+                    reference.node_id, reference.path[: index + 1], exc
+                )
+            ) from exc
+    return result
+
+
+def _bind_inputs(value: Any, outputs: Mapping[str, Any]) -> Any:
     if isinstance(value, OutputRef):
-        result = outputs[value.node_id]
-        for index, part in enumerate(value.path):
-            try:
-                if isinstance(part, str) and isinstance(result, dict):
-                    result = result[part]
-                elif isinstance(part, int) and isinstance(result, list):
-                    result = result[part]
-                else:
-                    raise ValueError("output path type mismatch")
-            except (KeyError, IndexError, ValueError) as exc:
-                # Keep exception categories compatible while identifying the
-                # upstream node and the first path component that failed.
-                raise type(exc)(
-                    "cannot resolve output from node {!r} at path {!r}: {}".format(
-                        value.node_id, value.path[: index + 1], exc
-                    )
-                ) from exc
-        return _copy_payload(result) if copy_outputs else result
+        return _copy_payload(_read_output(value, outputs))
     if isinstance(value, dict):
-        return {
-            key: _bind_inputs(child, outputs, copy_outputs)
-            for key, child in value.items()
-        }
+        return {key: _bind_inputs(child, outputs) for key, child in value.items()}
     if isinstance(value, list):
-        return [_bind_inputs(child, outputs, copy_outputs) for child in value]
+        return [_bind_inputs(child, outputs) for child in value]
     return value
 
 

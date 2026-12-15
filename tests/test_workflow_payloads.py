@@ -216,6 +216,19 @@ def test_binding_stops_copying_repeated_outputs_at_the_input_limit():
     assert 0 < len(visited) < 10
 
 
+def test_oversized_binding_stops_before_looking_up_later_references():
+    inputs = {"samples": [OutputRef("large"), OutputRef("later", ("missing",))]}
+    with pytest.raises(PayloadLimitError):
+        resolve_inputs(inputs, {"large": "x" * 512, "later": {}}, max_bytes=128)
+
+
+@pytest.mark.parametrize("limit", [None, 128])
+def test_bound_output_cannot_introduce_new_references(limit):
+    outputs = {"source": [{"nested": OutputRef("other")}], "other": "unrelated"}
+    with pytest.raises(TypeError, match="finite JSON"):
+        resolve_inputs({"value": OutputRef("source")}, outputs, max_bytes=limit)
+
+
 def test_repeated_bindings_have_independent_copies_and_a_shared_byte_limit():
     source = {"values": [{"sample": "x" * 80}]}
     inputs = {"samples": [OutputRef("source", ("values", 0))] * 2}
