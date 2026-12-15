@@ -14,7 +14,7 @@ import time
 import weakref
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Union
+from typing import Any, Dict, Iterable, Iterator, Optional, Union
 
 from .model import NodeResult, NodeStatus, RunStatus, _name, _positive_int
 
@@ -82,8 +82,7 @@ def _json(value: Any) -> str:
     return json.dumps(value, allow_nan=False, separators=(",", ":"), ensure_ascii=True)
 
 
-def _run_status(nodes) -> str:
-    statuses = {NodeStatus(node["status"]) for node in nodes}
+def _run_status(statuses: set[NodeStatus]) -> str:
     if NodeStatus.UNKNOWN in statuses:
         return RunStatus.NEEDS_ATTENTION.value
     if statuses.intersection({NodeStatus.FAILED, NodeStatus.TIMED_OUT}):
@@ -451,15 +450,17 @@ class SQLiteJournal:
             params,
         ):
             node = dict(zip(row.keys(), row))
-            if node["run_id"] not in records:
+            record = records.get(node["run_id"])
+            if record is None:
                 raise JournalError("durable operation is missing its run")
+            node["run_id"] = record["run_id"]
             node["output"] = json.loads(node["output"]) if node["output"] else None
             node["claims"] = json.loads(node["claims"])
             node["checkpoint"] = (
                 json.loads(node["checkpoint"]) if node["checkpoint"] else None
             )
             node["lease_active"] = bool(node["lease_active"])
-            records[node["run_id"]]["nodes"].append(node)
+            record["nodes"].append(node)
         for run_id, record in records.items():
             if len(record["nodes"]) != record["node_count"]:
                 raise JournalError(
@@ -467,21 +468,25 @@ class SQLiteJournal:
                 )
         return list(records.values())
 
-    def _recover(self, records: list) -> None:
-        """Commit conservative recovery after the engine validates all leases."""
+    def _recover(self, records: Iterable[dict]) -> None:
+        """Commit interrupted runs after the engine validates all leases."""
+        interrupted = [record for record in records if record["finished_at"] is None]
+        if not interrupted:
+            return
         with self._transaction() as db:
-            for record in records:
-                if record["finished_at"] is not None:
-                    continue
+            for record in interrupted:
+                statuses = set()
                 for node in record["nodes"]:
                     status = NodeStatus(node["status"])
                     if status.terminal:
+                        statuses.add(status)
                         continue
                     status = (
                         NodeStatus.UNKNOWN
                         if node["lease_active"]
                         else (NodeStatus.CANCELLED)
                     )
+                    statuses.add(status)
                     node.update(
                         status=status.value,
                         error="process interrupted; device result requires reconciliation"
@@ -500,7 +505,7 @@ class SQLiteJournal:
                             node["node_id"],
                         ),
                     )
-                record["status"] = _run_status(record["nodes"])
+                record["status"] = _run_status(statuses)
                 record["finished_at"] = time.time()
                 db.execute(
                     "UPDATE runs SET status=?, finished_at=? WHERE run_id=?",

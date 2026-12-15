@@ -1,5 +1,6 @@
 """Rebuild retained handles and quarantine before admitting new device commands."""
 
+from collections import defaultdict, deque
 from typing import TYPE_CHECKING
 
 from .compiler import check_claims
@@ -13,12 +14,15 @@ if TYPE_CHECKING:
 
 def restore_journal(engine: "WorkflowEngine") -> None:
     journal = engine._journal
-    records = journal._load()
+    records = deque(journal._load())
     used = dict.fromkeys(engine._resources, 0)
+    held = defaultdict(list)
     for record in records:
         run_status = RunStatus(record["status"])
+        statuses = set()
         for node in record["nodes"]:
             status = NodeStatus(node["status"])
+            statuses.add(status)
             if record["finished_at"] is not None and not status.terminal:
                 raise JournalError("finished durable run has an unfinished operation")
             if (
@@ -62,10 +66,12 @@ def restore_journal(engine: "WorkflowEngine") -> None:
                     ResourceClaim(name, units) for name, units in node["claims"].items()
                 )
                 check_claims(claims, engine._resources)
+                held[record["run_id"]].append((node["node_id"], claims))
                 for claim in claims:
                     used[claim.resource] += claim.units
-        if record["finished_at"] is not None and run_status.value != _run_status(
-            record["nodes"]
+        if (
+            record["finished_at"] is not None
+            and run_status.value != _run_status(statuses)
         ):
             raise JournalError("durable run outcome disagrees with its operations")
     for name, units in used.items():
@@ -73,18 +79,21 @@ def restore_journal(engine: "WorkflowEngine") -> None:
             raise ValueError("recovered leases exceed resource capacity: " + name)
     # Do not mutate the database until every unresolved claim is feasible.
     journal._recover(records)
-    restored = [(record, WorkflowRun._restore(engine, record)) for record in records]
+    # Release each raw record as its handle takes ownership of the JSON payloads.
+    # Unkeyed, never-dispatched runs only need their cancellation committed.
     submissions, leases, quarantined = {}, {}, {}
-    for record, run in restored:
+    while records:
+        record = records.popleft()
+        operations = held.pop(record["run_id"], ())
+        if record["idempotency_key"] is None and not operations:
+            continue
+        run = WorkflowRun._restore(engine, record)
         if run.idempotency_key is not None:
             submissions[run.idempotency_key] = (record["fingerprint"], run)
-        for node in record["nodes"]:
-            if node["lease_active"]:
-                operation_id = run.operation_id(node["node_id"])
-                leases[operation_id] = tuple(
-                    ResourceClaim(name, units) for name, units in node["claims"].items()
-                )
-                quarantined[operation_id] = (run, node["node_id"])
+        for node_id, claims in operations:
+            operation_id = run.operation_id(node_id)
+            leases[operation_id] = claims
+            quarantined[operation_id] = (run, node_id)
     # Publish the fully reconstructed ownership map as one event-loop turn.
     engine._submissions.update(submissions)
     engine._leases.update(leases)

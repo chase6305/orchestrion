@@ -128,11 +128,18 @@ def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
         assert len(queries) <= 2
 
         async def restart():
-            async with WorkflowEngine([], journal=journal) as engine:
+            async with WorkflowEngine(
+                [], journal=journal, max_events_per_run=1
+            ) as engine:
                 assert engine.prune_idempotency_keys(1) == 2
-                newest = engine.get_run_by_key("m").snapshot()
+                run = engine.get_run_by_key("m")
+                newest = run.snapshot()
                 assert list(newest.nodes) == ["z", "a"]
                 assert newest.nodes["z"].output == {"key": "m"}
+                assert [(e.node_id, e.sequence, e.kind) for e in run.events()] == [
+                    ("a", 2, "recovered")
+                ]
+                assert run.events(after=2) == ()
                 assert journal.prune_completed_runs(1) == 2
                 assert journal.get_run(expected[1]["run_id"]) is not None
 

@@ -5,6 +5,7 @@ import time
 import uuid
 from collections import defaultdict, deque
 from dataclasses import replace
+from itertools import islice
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
 from .actions import ActionContext
@@ -79,7 +80,7 @@ class WorkflowRun:
     def _restore(
         cls, engine: "WorkflowEngine", record: Dict[str, Any]
     ) -> "WorkflowRun":
-        """Restore a final handle, never a graph that can dispatch device work."""
+        """Consume a validated record to build a final, non-dispatchable handle."""
         run = cls.__new__(cls)
         run._engine = engine
         run._run_id = record["run_id"]
@@ -92,8 +93,13 @@ class WorkflowRun:
         run._ready_entries = {}
         run._unfinished = 0
         run._policy = FailurePolicy.FAIL_FAST
-        run._results = {
-            node["node_id"]: NodeResult(
+        # Drop raw node dictionaries as we materialize results, including for
+        # a single wide run whose rows dominate the entire recovery set.
+        nodes = deque(record.pop("nodes"))
+        run._results = {}
+        while nodes:
+            node = nodes.popleft()
+            run._results[node["node_id"]] = NodeResult(
                 node_id=node["node_id"],
                 action=node["action"],
                 status=NodeStatus(node["status"]),
@@ -105,16 +111,15 @@ class WorkflowRun:
                 checkpoint=node["checkpoint"],
                 action_version=node["action_version"],
             )
-            for node in record["nodes"]
-        }
         run._contexts = {}
         run._events = deque(maxlen=engine._max_events)
-        run._sequence = 0
         run._cancelled = run._failed_fast = False
         run._status = RunStatus(record["status"])
         run._done = engine._loop.create_future()
         run._done.set_result(None)
-        for node_id in run._results:
+        # Preserve cursor positions without constructing already evicted events.
+        run._sequence = max(0, len(run._results) - engine._max_events)
+        for node_id in islice(run._results, run._sequence, None):
             run._emit(node_id, "recovered")
         return run
 
