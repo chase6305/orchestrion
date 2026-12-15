@@ -34,6 +34,9 @@ from orchestrion.workflow.model import _snapshot
         False,
         0,
         -1,
+        2**64 - 1,
+        -(2**64),
+        2**64 + 1,
         10**100,
         -(10**100),
         1.25,
@@ -176,8 +179,11 @@ def test_oversized_iterated_container_stops_before_consuming_all_items():
     assert 0 < len(visited) < 20
 
 
-def test_output_reference_budget_matches_its_json_preview():
-    reference = OutputRef('vision/中"', ("poses", 0, "x"))
+@pytest.mark.parametrize(
+    "path", [(), ("",), (0,), ("poses", 0, "x"), ('中"\n', 2**64, "😀")]
+)
+def test_output_reference_budget_matches_its_json_preview(path):
+    reference = OutputRef('vision/中"', path)
     preview = {
         "target": {
             "$output": {"node_id": reference.node_id, "path": list(reference.path)}

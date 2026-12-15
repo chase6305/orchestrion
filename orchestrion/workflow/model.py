@@ -119,6 +119,10 @@ class OutputRef:
         object.__setattr__(self, "path", tuple(path))
 
 
+# Compact JSON bytes in a reference excluding the quoted ID and path elements.
+_REFERENCE_BYTES = len('{"$output":{"node_id":"","path":[]}}') - 2
+
+
 def _snapshot(
     value: Any, *, references: bool = False, max_bytes: Optional[int] = None
 ) -> Any:
@@ -126,63 +130,68 @@ def _snapshot(
     if max_bytes is None and (value is None or isinstance(value, (str, bool, int))):
         return value
     ancestors = set()
-    remaining = max_bytes
 
     if max_bytes is not None:
+        remaining = max_bytes
+
+        def exceeded() -> None:
+            raise PayloadLimitError("JSON payload exceeds {} bytes".format(max_bytes))
 
         def charge(amount: int) -> None:
             nonlocal remaining
-            if remaining is not None:
-                remaining -= amount
-                if remaining < 0:
-                    raise PayloadLimitError(
-                        "JSON payload exceeds {} bytes".format(max_bytes)
-                    )
+            remaining -= amount
+            if remaining < 0:
+                exceeded()
 
         def scalar(item: Any) -> None:
             if isinstance(item, str):
                 # Reject huge strings before allocating their escaped representation.
-                text_length = str.__len__(item)
-                charge(text_length + 2)
-                charge(len(encode_basestring_ascii(item)) - text_length - 2)
+                if str.__len__(item) + 2 > remaining:
+                    exceeded()
+                charge(len(encode_basestring_ascii(item)))
             elif item is None or item is True:
                 charge(4)  # null / true
             elif item is False:
                 charge(5)
             elif isinstance(item, int):
-                # A lower decimal-digit bound avoids converting enormous integers.
-                # 0.30102 is a lower bound for log10(2); bit_length covers both signs.
-                minimum_size = max(
-                    1, (int.bit_length(item) - 1) * 30102 // 100000 + 1
-                )
-                if int.__lt__(item, 0):
-                    minimum_size += 1
-                charge(minimum_size)
-                # JSON uses the base numeric repr, bypassing subclass overrides.
-                charge(len(int.__repr__(item)) - minimum_size)
+                # For large integers, use a lower bound on log10(2) to reject
+                # oversized values before attempting decimal conversion.
+                bits = int.bit_length(item)
+                if bits > 64:
+                    minimum_size = (bits - 1) * 30102 // 100000 + 1
+                    if int.__lt__(item, 0):
+                        minimum_size += 1
+                    if minimum_size > remaining:
+                        exceeded()
+                charge(len(int.__repr__(item)))
             else:
                 # visit() only passes finite floats through this branch.
                 charge(len(float.__repr__(item)))
 
     def visit(item: Any) -> Any:
         if item is None or isinstance(item, (str, bool, int)):
-            if remaining is not None:
+            if max_bytes is not None:
                 scalar(item)
             return item
         if isinstance(item, float) and math.isfinite(item):
-            if remaining is not None:
+            if max_bytes is not None:
                 scalar(item)
             return item
         if references and isinstance(item, OutputRef):
-            if remaining is not None:
-                visit({"$output": {"node_id": item.node_id, "path": list(item.path)}})
+            if max_bytes is not None:
+                # The constructor already normalizes the path to a tuple of scalars.
+                charge(_REFERENCE_BYTES + max(0, len(item.path) - 1))
+                scalar(item.node_id)
+                for part in item.path:
+                    scalar(part)
             return item
         if isinstance(item, (dict, list, tuple)):
-            if id(item) in ancestors:
+            identity = id(item)
+            if identity in ancestors:
                 raise ValueError("workflow data must not contain cycles")
-            ancestors.add(id(item))
+            ancestors.add(identity)
             try:
-                if remaining is not None:
+                if max_bytes is not None:
                     charge(2)
                 if isinstance(item, dict):
                     result = {}
@@ -191,7 +200,7 @@ def _snapshot(
                             raise TypeError(
                                 "workflow data requires string dictionary keys"
                             )
-                        if remaining is not None:
+                        if max_bytes is not None:
                             scalar(key)
                             charge(1)
                         key = _json_key(key)
@@ -200,15 +209,19 @@ def _snapshot(
                         result[key] = visit(child)
                 else:
                     result = [visit(child) for child in item]
-                if remaining is not None:
-                    # Count separators from copied entries, not subclass lengths.
-                    charge(max(0, len(result) - 1))
+                # Count separators from copied entries, not subclass lengths.
+                if max_bytes is not None and len(result) > 1:
+                    charge(len(result) - 1)
                 return result
             finally:
-                ancestors.remove(id(item))
+                ancestors.remove(identity)
         raise TypeError("workflow data must be finite JSON values or input OutputRefs")
 
-    return visit(value)
+    try:
+        return visit(value)
+    finally:
+        # Break the recursive closure's cycle between node snapshots.
+        visit = None
 
 
 def _copy_payload(value: Any) -> Any:
