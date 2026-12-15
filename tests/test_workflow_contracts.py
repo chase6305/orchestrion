@@ -42,6 +42,52 @@ async def echo(context, inputs):
     return inputs
 
 
+def test_registration_keeps_the_checked_capacity_handler_and_action_version():
+    overrides = {}
+
+    class ConfiguredResource(Resource):
+        def __getattribute__(self, name):
+            return overrides.get(name, super().__getattribute__(name))
+
+    class ConfiguredAction(Action):
+        def __getattribute__(self, name):
+            return overrides.get(name, super().__getattribute__(name))
+
+    async def alternate(context, inputs):
+        return "redirected"
+
+    async def scenario():
+        action = ConfiguredAction("read", echo, (ResourceClaim("cam"),), version="v1")
+        graph = Workflow((Node("n", "read", {"id": 1}),))
+        async with WorkflowEngine([action], [ConfiguredResource("cam")]) as engine:
+            catalog = engine.describe()
+            run = engine.submit(graph, idempotency_key="cycle")
+            overrides.update(capacity=8, claims=(), handler=alternate, version="v2")
+            assert (await run.wait(1)).nodes["n"].output == {"id": 1}
+            assert engine.describe() == catalog
+            assert engine.validate(graph)["nodes"][0]["claims"] == {"cam": 1}
+            assert engine.submit(graph, idempotency_key="cycle") is run
+
+    asyncio.run(scenario())
+
+
+def test_a_dynamic_claim_uses_one_resource_for_duplicate_detection_and_merging():
+    names = []
+
+    class ConfiguredClaim(ResourceClaim):
+        def __getattribute__(self, name):
+            if name == "resource" and names:
+                return names.pop(0)
+            return super().__getattribute__(name)
+
+    claim = ConfiguredClaim("other")
+    names.append("camera")
+    engine = WorkflowEngine(
+        [Action("read", echo, (claim,))], [Resource("camera"), Resource("other")]
+    )
+    assert engine.describe()["actions"]["read"]["claims"] == {"camera": 1}
+
+
 def test_resource_and_dependency_identity_use_the_stored_text():
     class SdkName(str):
         def __hash__(self):

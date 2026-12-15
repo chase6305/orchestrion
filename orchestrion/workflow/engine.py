@@ -131,6 +131,8 @@ class WorkflowEngine:
         for resource in resources:
             if not isinstance(resource, Resource):
                 raise TypeError("resources must contain Resource objects")
+            if type(resource) is not Resource:
+                resource = Resource(resource.name, resource.capacity)
             if resource.name in self._resources:
                 raise ValueError("duplicate resource: " + resource.name)
             self._resources[resource.name] = resource
@@ -138,12 +140,17 @@ class WorkflowEngine:
         for action in actions:
             if not isinstance(action, Action):
                 raise TypeError("actions must contain Action objects")
-            if action.name in self._actions:
-                raise ValueError("duplicate action: " + action.name)
+            name = _name(action.name, "action name")
+            if name in self._actions:
+                raise ValueError("duplicate action: " + name)
             claims = merge_claims(action.claims)
             check_claims(claims, self._resources)
-            self._actions[action.name] = replace(
-                action,
+            # Keep the handler paired with its version and checked claims even
+            # if a subclass reads these fields from live SDK configuration.
+            self._actions[name] = Action(
+                name,
+                action.handler,
+                version=action.version,
                 claims=claims,
                 input_schema=copy.deepcopy(action.input_schema),
                 output_schema=copy.deepcopy(action.output_schema),

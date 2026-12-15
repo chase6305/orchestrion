@@ -50,6 +50,10 @@ def merge_claims(*groups: Tuple[ResourceClaim, ...]) -> Tuple[ResourceClaim, ...
     for group in groups:
         seen = set()
         for claim in group:
+            if type(claim) is not ResourceClaim:
+                if not isinstance(claim, ResourceClaim):
+                    raise TypeError("claims must contain ResourceClaim objects")
+                claim = ResourceClaim(claim.resource, claim.units)
             if claim.resource in seen:
                 raise ValueError("duplicate resource claim: " + claim.resource)
             seen.add(claim.resource)

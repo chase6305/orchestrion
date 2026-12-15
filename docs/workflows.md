@@ -79,6 +79,11 @@ full validation immediately before dispatch. Output violations fail the producer
 with `ActionOutputError` and skip its dependants; retained JSON remains available
 for diagnosis. Optional or dynamic data still requires runtime validation.
 
+Registration captures the current resource capacities, action handlers,
+versions and mandatory claims, including fields supplied by subclasses.
+The handler itself can still use a live SDK connection. Update the action
+version when a binding change affects what the device will do.
+
 If a `Node` subclass derives its action or dependencies from mutable inputs in
 `__post_init__`, compilation refreshes those fields before selecting the action's
 schema, version and resource claims. The engine uses a plain `Node` snapshot
