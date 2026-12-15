@@ -27,6 +27,7 @@ except ImportError:
 
 _APPLICATION_ID = 0x4F524348
 _VERSION = 1
+_ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"), ensure_ascii=True)
 
 # Keep Python functions out of the on-disk indexes so existing v1 writers can
 # still use the database. Recovery and pruning share the same protected IDs.
@@ -79,7 +80,17 @@ class JournalInUse(JournalError):
 
 
 def _json(value: Any) -> str:
-    return json.dumps(value, allow_nan=False, separators=(",", ":"), ensure_ascii=True)
+    return "null" if value is None else _ENCODER.encode(value)
+
+
+def _read_json(value: Optional[str]) -> Any:
+    # No output and empty claims are common for entire graphs. Each caller
+    # still gets its own mutable containers.
+    if value is None or value == "null":
+        return None
+    if value == "{}":
+        return {}
+    return json.loads(value)
 
 
 def _run_status(statuses: set[NodeStatus]) -> str:
@@ -265,10 +276,12 @@ class SQLiteJournal:
         self._owner = weakref.ref(engine)
         self._bound = True
 
-    def _event(self, db, run_id, node_id, kind, detail=None, *, trim=True) -> None:
+    def _event(
+        self, db, run_id, node_id, kind, detail=None, *, trim=True, encoded=False
+    ) -> None:
         db.execute(
             "INSERT INTO events(run_id,node_id,kind,timestamp,detail) VALUES(?,?,?,?,?)",
-            (run_id, node_id, kind, time.time(), _json(detail)),
+            (run_id, node_id, kind, time.time(), detail if encoded else _json(detail)),
         )
         if run_id in self._event_counts:
             self._event_counts[run_id] += 1
@@ -393,13 +406,14 @@ class SQLiteJournal:
 
     def _checkpoint(self, run_id: str, node_id: str, data: Any) -> None:
         with self._transaction() as db:
+            payload = _json(data)
             cursor = db.execute(
                 "UPDATE nodes SET checkpoint=? WHERE run_id=? AND node_id=?",
-                (_json(data), run_id, node_id),
+                (payload, run_id, node_id),
             )
             if cursor.rowcount != 1:
                 raise JournalError("missing durable checkpoint record")
-            self._event(db, run_id, node_id, "checkpoint", data)
+            self._event(db, run_id, node_id, "checkpoint", payload, encoded=True)
 
     def _reconcile(self, run_id: str, node_id: str, evidence: str) -> None:
         with self._transaction() as db:
@@ -454,11 +468,9 @@ class SQLiteJournal:
             if record is None:
                 raise JournalError("durable operation is missing its run")
             node["run_id"] = record["run_id"]
-            node["output"] = json.loads(node["output"]) if node["output"] else None
-            node["claims"] = json.loads(node["claims"])
-            node["checkpoint"] = (
-                json.loads(node["checkpoint"]) if node["checkpoint"] else None
-            )
+            node["output"] = _read_json(node["output"])
+            node["claims"] = _read_json(node["claims"])
+            node["checkpoint"] = _read_json(node["checkpoint"])
             node["lease_active"] = bool(node["lease_active"])
             record["nodes"].append(node)
         for run_id, record in records.items():
@@ -531,7 +543,7 @@ class SQLiteJournal:
             raise ValueError("after must be a nonnegative integer")
         try:
             return [
-                dict(row, detail=json.loads(row["detail"]))
+                dict(row, detail=_read_json(row["detail"]))
                 for row in self._db.execute(
                     "SELECT * FROM events WHERE run_id=? AND sequence>? "
                     "ORDER BY sequence",

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+import orchestrion.workflow.journal as journal_module
 from orchestrion.workflow import (
     Action,
     ExecutionUncertain,
@@ -712,6 +713,38 @@ def test_slow_commit_cannot_dispatch_an_expired_device_command(tmp_path, budget_
                 assert calls == []
                 assert not engine.resource_snapshot()["quarantined"]
                 assert not journal.get_run(run.run_id)["nodes"][0]["lease_active"]
+
+    asyncio.run(scenario())
+
+
+def test_checkpoint_is_encoded_once_and_read_as_independent_json(tmp_path):
+    ticket = {"id": "设备/42", "meta": ["null", None, {}, False]}
+
+    async def record(context, inputs):
+        with patch.object(
+            journal_module, "_json", wraps=journal_module._json
+        ) as encode:
+            context.checkpoint(ticket)
+            encode.assert_called_once_with(ticket)
+        return {}
+
+    async def scenario():
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [Action("record", record)], journal=journal
+            ) as engine:
+                run = engine.submit(Workflow((Node("n", "record"),)))
+                assert (await run.wait(1)).status == RunStatus.SUCCEEDED
+                node = journal.get_run(run.run_id)["nodes"][0]
+                event = next(
+                    e for e in journal.events(run.run_id) if e["kind"] == "checkpoint"
+                )
+                assert event["detail"] == node["checkpoint"] == ticket
+                event["detail"]["meta"].clear()
+                assert node["checkpoint"] == ticket
+                node["output"]["value"] = 1
+                assert node["claims"] == {}
+                assert journal.get_run(run.run_id)["nodes"][0]["output"] == {}
 
     asyncio.run(scenario())
 
