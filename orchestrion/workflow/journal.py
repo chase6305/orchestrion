@@ -598,10 +598,8 @@ class SQLiteJournal:
                 f"SELECT runs.* FROM ({_RECOVERY_IDS}) AS required "
                 "LEFT JOIN runs ON runs.run_id=required.run_id ORDER BY runs.rowid"
             )
-            predicate, params = f"run_id IN ({_RECOVERY_IDS})", ()
         else:
             headers = self._db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,))
-            predicate, params = "run_id=?", (run_id,)
         records = {}
         for row in headers:
             if row["run_id"] is None:
@@ -626,11 +624,24 @@ class SQLiteJournal:
             records[row["run_id"]] = record
         if not records:
             return []
+        # Reuse the selected IDs. Repeating the recovery query can recheck a
+        # long history of reconciliation evidence just to restore one run.
+        limit = (
+            self._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+            if hasattr(self._db, "getlimit")
+            else 999  # SQLite's historical default on older Python builds.
+        )
+        if len(records) <= limit:
+            params = tuple(records)
+            required = ",".join("?" * len(params))
+        else:
+            # Keep two queries even for histories over SQLite's bind limit.
+            required, params = _RECOVERY_IDS, ()
         # Sort only integer row IDs, not potentially large output/checkpoint
         # payloads. Node IDs need not be in lexical order within a workflow.
         rows = self._db.execute(
             "SELECT * FROM nodes WHERE rowid IN ("
-            f"SELECT rowid FROM nodes WHERE {predicate}) ORDER BY rowid",
+            f"SELECT rowid FROM nodes WHERE run_id IN ({required})) ORDER BY rowid",
             params,
         )
         columns = tuple(column[0] for column in rows.description)

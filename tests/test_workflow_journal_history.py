@@ -487,6 +487,35 @@ def test_ignored_audit_eviction_rolls_back_reconciliation(tmp_path):
     asyncio.run(scenario())
 
 
+def test_recovery_reuses_selected_ids_without_a_second_evidence_scan(tmp_path):
+    checked = []
+
+    def check(timestamp, evidence):
+        checked.append(evidence)
+        return journal_module._has_reconciliation(timestamp, evidence)
+
+    with SQLiteJournal(tmp_path / "cell.db") as journal:
+        with journal._transaction() as db:
+            db.executemany(
+                "INSERT INTO runs VALUES (?, ?, ?, 'needs_attention', 1, 1, 2)",
+                [("done", None, None), ("a'?", "a", "hash"), ("b", "b", "hash")],
+            )
+            db.execute(
+                "INSERT INTO nodes(run_id, node_id, action, status, claims, "
+                "reconciled_at, reconciliation_evidence) "
+                "SELECT run_id, 'n', 'read', 'unknown', '{}', 3, run_id FROM runs"
+            )
+        db.create_function("has_reconciliation", 2, check)
+        expected = journal._load()
+        assert [run["run_id"] for run in expected] == ["a'?", "b"]
+        assert checked.count("done") == 1
+
+        if hasattr(db, "setlimit"):
+            # Force the indexed subquery fallback without a large fixture.
+            db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
+            assert journal._load() == expected
+
+
 def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
     path = tmp_path / "cell.db"
 

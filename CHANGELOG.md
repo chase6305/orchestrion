@@ -13,7 +13,8 @@
 - Hash workflow submissions in small batches. Existing durable fingerprints
   and nested workflow versions remain compatible.
 - Look up unkeyed history directly during SQLite pruning. Use the recovery
-  index to find unknown operations in wide workflows.
+  index to find unknown operations in wide workflows. Reuse selected IDs
+  to avoid checking old reconciliation evidence twice on restart.
 - Report the count of prunable workflow keys without walking completed runs.
   Skip the retained tail when pruning old keys.
 - Detach pruned submission keys together so handle cleanup can safely reuse a

@@ -323,6 +323,8 @@ The first open of an older version 1 journal builds two partial indexes. Allow
 time for a one-time scan of the runs and nodes tables. The file stays at version 1.
 Later restarts read retained runs and their nodes in two queries, preserving
 submission order for key pruning and node order for restored results.
+When the selected run IDs fit SQLite's parameter limit, the node query
+reuses them directly. Larger histories repeat the indexed selection.
 Recovery validates each selected node before writing. For an unkeyed run,
 the engine counts outcomes as it reads and retains only the information needed
 to reconcile outstanding operations. All results and checkpoints remain
