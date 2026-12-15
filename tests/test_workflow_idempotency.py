@@ -558,13 +558,13 @@ def test_pruning_skips_protected_keys_and_stops_before_the_retained_tail(monkeyp
                 assert engine.get_run_by_key("first") is first
                 checked.clear()
                 assert engine.prune_idempotency_keys(2) == 1
-                assert checked == ["third"]
+                # Every remaining queued key is eligible. No per-run checks.
+                assert checked == []
                 assert engine.get_run_by_key("third") is None
                 # A late confirmation only reopens the affected suffix.
-                checked.clear()
                 engine.confirm_quiescent(blocked.operation_id("late"), evidence="idle")
                 assert engine.prune_idempotency_keys(2) == 1
-                assert checked == ["blocked"]
+                assert checked == []
                 assert engine.get_run_by_key("blocked") is None
                 engine.confirm_quiescent(first.operation_id("a"), evidence="stopped")
                 # An early confirmation must not make an active key eligible.

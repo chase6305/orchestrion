@@ -604,14 +604,24 @@ class WorkflowEngine:
         """
         self._check_loop()
         keep_last = _nonnegative_int(keep_last, "keep_last")
-        count = self._prunable_key_count - keep_last
+        eligible = self._prunable_key_count
+        count = eligible - keep_last
         if count <= 0:
             return 0
         # The skipped prefix followed by the queue is the submission order.
-        # Advance neither until the durable key removal has committed.
+        # Commit before advancing either, then detach the entire batch before
+        # releasing handles. Cleanup callbacks may immediately reuse the keys.
+        queue = self._prune_queue
+        if len(queue) == eligible:
+            # All protected keys are already in the skipped prefix.
+            if self._journal is not None:
+                keys = (queue[0],) if count == 1 else tuple(islice(queue, count))
+                self._record_journal("_prune_keys", keys, strict=True)
+            retired = [self._submissions.pop(queue.popleft()) for _ in range(count)]
+            return len(retired)
         removed = []
         skipped = []
-        for key in self._prune_queue:
+        for key in queue:
             if self._submissions[key][1]._key_prunable:
                 removed.append(key)
                 if len(removed) == count:
@@ -620,11 +630,9 @@ class WorkflowEngine:
                 skipped.append(key)
         self._record_journal("_prune_keys", removed, strict=True)
         for _ in range(len(removed) + len(skipped)):
-            self._prune_queue.popleft()
+            queue.popleft()
         for key in skipped:
             self._skipped_keys[key] = None
-        # Releasing a handle can invoke cleanup that prunes or reuses another
-        # key in this batch. Detach every entry before releasing any handle.
         retired = [self._submissions.pop(key) for key in removed]
         return len(retired)
 
