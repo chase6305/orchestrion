@@ -199,6 +199,83 @@ def test_output_paths_and_fields_match_the_durable_submission(tmp_path):
     asyncio.run(scenario())
 
 
+def test_recovered_operations_with_equal_claims_release_units_independently(tmp_path):
+    path = tmp_path / "cell.db"
+    resources = [Resource("arm", 5)]
+    pair = (ResourceClaim("arm", 2),)
+    graph = Workflow(
+        (
+            Node("done", "move", claims=pair),
+            Node("a", "move", claims=pair),
+            Node("b", "move", claims=pair),
+            Node("c", "move", claims=(ResourceClaim("arm"),)),
+            Node("d", "move"),
+        ),
+        failure_policy=FailurePolicy.CONTINUE_INDEPENDENT,
+    )
+
+    async def move(context, inputs):
+        context.checkpoint({"ticket": context.node_id})
+        if context.node_id != "done":
+            raise ExecutionUncertain("lost result")
+
+    async def scenario():
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [Action("move", move, version="v1")], resources, journal=journal
+            ) as engine:
+                run = engine.submit(graph, idempotency_key="once")
+                expected = await run.wait(2)
+                nodes = journal.get_run(run.run_id)["nodes"]
+                nodes[0]["claims"].clear()
+                assert nodes[1]["claims"] == {"arm": 2}
+                nodes[1]["claims"].clear()
+                assert nodes[2]["claims"] == {"arm": 2}
+
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([], resources, journal=journal) as engine:
+                restored = engine.get_run_by_key("once")
+                assert restored.snapshot() == expected
+                a, b = (restored.operation_id(name) for name in ("a", "b"))
+                assert engine._leases[a] is engine._leases[b]
+                for name, used in (("b", 5), ("c", 3), ("a", 2), ("d", 0)):
+                    arm = engine.resource_snapshot()["resources"]["arm"]
+                    assert arm["used"] == used
+                    assert engine.prune_idempotency_keys(0) == 0
+                    operation = restored.operation_id(name)
+                    engine.confirm_quiescent(operation, evidence="idle")
+                assert engine.prune_idempotency_keys(0) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "field, invalid",
+    [("output", "{"), ("checkpoint", '{"id":1,"id":2}'), ("claims", "[]")],
+)
+def test_recovery_checks_unretained_data_before_changing_interrupted_work(
+    tmp_path, field, invalid
+):
+    async def recover(journal):
+        async with WorkflowEngine([], journal=journal):
+            pytest.fail("accepted an invalid durable operation")
+
+    with SQLiteJournal(tmp_path / "cell.db") as journal:
+        with journal._transaction() as db:
+            db.execute(
+                "INSERT INTO runs VALUES ('old', NULL, NULL, 'running', 1, 2, NULL)"
+            )
+            db.execute(
+                "INSERT INTO nodes(run_id,node_id,action,status,claims) VALUES "
+                "('old','a','read','succeeded','{}'), ('old','b','read','pending','{}')"
+            )
+            db.execute(f"UPDATE nodes SET {field}=? WHERE node_id='a'", (invalid,))
+        before = list(db.iterdump())
+        with pytest.raises(JournalError):
+            asyncio.run(recover(journal))
+        assert list(db.iterdump()) == before
+
+
 def test_interrupted_queue_recovers_in_groups_without_losing_a_late_lease(tmp_path):
     path = tmp_path / "cell.db"
     resources = [Resource("arm")]

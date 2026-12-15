@@ -58,8 +58,9 @@
 - Reuse repeated text when reading SQLite events. Copy retained results and
   in-memory events without revalidating the structure of each JSON tree.
 - Add two partial indexes to version 1 journals and batch restart reads.
-  Decode directly into results and build recovered events on demand. Protect
-  unresolved operations from pruning when lease or reconciliation data is missing.
+  Reuse immutable resource claims across adjacent results while keeping
+  reservations independent. Build recovered events on demand and protect
+  unresolved operations with missing leases or reconciliation data from pruning.
 - Store workflow dependency counts and successor lists only where edges exist.
   Skip graph traversal allocation when leaf nodes complete.
 - Remove cancelled workflow nodes directly from dispatch and resource queues.

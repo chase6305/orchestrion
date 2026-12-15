@@ -2,10 +2,17 @@
 
 import time
 from collections import deque
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 from .compiler import check_claims
-from .journal import JournalError, _has_reconciliation, _RecoveryUpdate
+from .journal import (
+    JournalError,
+    _has_reconciliation,
+    _NodeRow,
+    _read_claims,
+    _read_json,
+    _RecoveryUpdate,
+)
 from .model import (
     NodeResult,
     NodeStatus,
@@ -21,66 +28,106 @@ if TYPE_CHECKING:
     from .engine import WorkflowEngine
 
 
-def _restore_node(record: dict, node: dict) -> Optional[NodeResult]:
-    """Validate every row. Only retained handles need complete result objects."""
-    _name(node["node_id"], "node ID")
-    status = NodeStatus(node["status"])
-    active = node["lease_active"]
-    interrupted = not status.terminal
-    if record["finished_at"] is not None and interrupted:
-        raise JournalError("finished durable run has an unfinished operation")
+_NODE_STATUSES = {status.value: status for status in NodeStatus}
+
+
+def _durable_status(node: _NodeRow) -> NodeStatus:
+    """Validate the recorded state before inferring an interrupted outcome."""
+    status = _NODE_STATUSES.get(node.status)
+    if status is None:
+        raise JournalError("invalid durable operation status")
+    active = node.lease_active
     if status in (NodeStatus.RUNNING, NodeStatus.CANCELLING) and not active:
         raise JournalError("dispatched durable operation is missing its lease")
-    timestamp = node["reconciled_at"]
-    evidence = node["reconciliation_evidence"]
+    timestamp = node.reconciled_at
+    evidence = node.reconciliation_evidence
     if status == NodeStatus.UNKNOWN and not active:
         if not _has_reconciliation(timestamp, evidence):
-            raise JournalError("unknown durable operation has no reconciliation evidence")
+            raise JournalError(
+                "unknown durable operation has no reconciliation evidence"
+            )
     elif timestamp is not None or evidence is not None:
         raise JournalError("durable reconciliation has an inconsistent operation state")
-    if active:
-        if status not in (NodeStatus.RUNNING, NodeStatus.CANCELLING, NodeStatus.UNKNOWN):
-            raise JournalError("durable lease has an inconsistent operation state")
-        claims = tuple(
-            ResourceClaim(name, units) for name, units in node["claims"].items()
+    if active and status not in (
+        NodeStatus.RUNNING,
+        NodeStatus.CANCELLING,
+        NodeStatus.UNKNOWN,
+    ):
+        raise JournalError("durable lease has an inconsistent operation state")
+    return status
+
+
+class _RestoreNodes:
+    """Decode selected rows using caches scoped to this one recovery."""
+
+    def __init__(self) -> None:
+        self._labels: Dict[str, str] = {}
+        self._previous = "{}"
+        self._decoded: dict = {}
+        self._claims: Optional[Tuple[ResourceClaim, ...]] = ()
+
+    def __call__(self, record: dict, node: _NodeRow) -> Optional[NodeResult]:
+        # Check JSON even for unkeyed work whose payload will not be retained.
+        output = _read_json(node.output)
+        checkpoint = _read_json(node.checkpoint)
+        if self._previous != node.claims:
+            self._decoded = _read_claims(node.claims)
+            self._previous = node.claims
+            self._claims = None
+        node_id = _name(node.node_id, "node ID")
+        status = _durable_status(node)
+        active = node.lease_active
+        if active:
+            # Adjacent operations may share an immutable claim description.
+            # Each operation still gets its own reservation and confirmation.
+            if self._claims is None:
+                self._claims = tuple(
+                    ResourceClaim(name, units) for name, units in self._decoded.items()
+                )
+            record.setdefault("leases", []).append((node_id, self._claims))
+        error = node.error
+        finished_at = node.finished_at
+        if not status.terminal:
+            if record["finished_at"] is not None:
+                raise JournalError("finished durable run has an unfinished operation")
+            updates = record.setdefault("updates", {})
+            update = updates.get(node.status)
+            if update is None:
+                update = updates[node.status] = _RecoveryUpdate(
+                    NodeStatus.UNKNOWN if active else NodeStatus.CANCELLED,
+                    "process interrupted; device result requires reconciliation"
+                    if active
+                    else "process interrupted before dispatch",
+                    time.time(),
+                )
+            update.count += 1
+            status = update.status
+            error = update.error
+            finished_at = update.finished_at
+        if "status_counts" in record:
+            record["status_counts"][status] += 1
+            return None
+        action = node.action
+        version = node.action_version
+        return NodeResult(
+            node_id=node_id,
+            action=self._labels.setdefault(action, action),
+            status=status,
+            output=output,
+            error=error,
+            started_at=node.started_at,
+            finished_at=finished_at,
+            feedback_dropped=node.feedback_dropped,
+            checkpoint=checkpoint,
+            action_version=self._labels.setdefault(version, version)
+            if version is not None
+            else None,
         )
-        record.setdefault("leases", []).append((node["node_id"], claims))
-    if interrupted:
-        updates = record.setdefault("updates", {})
-        previous = node["status"]
-        update = updates.get(previous)
-        if update is None:
-            update = updates[previous] = _RecoveryUpdate(
-                NodeStatus.UNKNOWN if active else NodeStatus.CANCELLED,
-                "process interrupted; device result requires reconciliation"
-                if active
-                else "process interrupted before dispatch",
-                time.time(),
-            )
-        update.count += 1
-        status = update.status
-        node["error"] = update.error
-        node["finished_at"] = update.finished_at
-    if "status_counts" in record:
-        record["status_counts"][status] += 1
-        return None
-    return NodeResult(
-        node_id=node["node_id"],
-        action=node["action"],
-        status=status,
-        output=node["output"],
-        error=node["error"],
-        started_at=node["started_at"],
-        finished_at=node["finished_at"],
-        feedback_dropped=node["feedback_dropped"],
-        checkpoint=node["checkpoint"],
-        action_version=node["action_version"],
-    )
 
 
 def restore_journal(engine: "WorkflowEngine") -> None:
     journal = engine._journal
-    records = deque(journal._load(node_factory=_restore_node))
+    records = deque(journal._load(node_factory=_RestoreNodes()))
     used = dict.fromkeys(engine._resources, 0)
     interrupted = []
     for record in records:

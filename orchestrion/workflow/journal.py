@@ -19,7 +19,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterator, NamedTuple, Optional, Sequence, Union
 
 from .model import (
     NodeResult,
@@ -47,7 +47,30 @@ _STATUS_DETAILS = {
     for statuses in (NodeStatus, RunStatus)
     for status in statuses
 }
-_NodeFactory = Callable[[dict, dict], Optional[NodeResult]]
+
+
+class _NodeRow(NamedTuple):
+    """Select columns by name so the physical order in a v1 file is immaterial."""
+
+    run_id: str
+    node_id: str
+    action: str
+    action_version: Optional[str]
+    status: str
+    output: Optional[str]
+    error: Optional[str]
+    started_at: Optional[float]
+    finished_at: Optional[float]
+    feedback_dropped: int
+    claims: str
+    lease_active: int
+    checkpoint: Optional[str]
+    reconciled_at: Optional[float]
+    reconciliation_evidence: Optional[str]
+
+
+_NODE_COLUMNS = ",".join(_NodeRow._fields)
+_NodeFactory = Callable[[dict, _NodeRow], Optional[NodeResult]]
 
 
 @dataclass
@@ -166,6 +189,13 @@ def _read_json(value: Optional[str]) -> Any:
     if not isinstance(value, str):
         raise JournalError("invalid JSON storage in journal")
     return _DECODER.decode(value)
+
+
+def _read_claims(value: str) -> dict:
+    claims = _read_json(value)
+    if not isinstance(claims, dict):
+        raise JournalError("durable operation has invalid resource claims")
+    return claims
 
 
 def _event_detail(kind: str, value: Optional[str]) -> Any:
@@ -588,42 +618,8 @@ class SQLiteJournal:
         except (sqlite3.Error, ValueError) as exc:
             raise JournalError("cannot load journal") from exc
 
-    def _read_runs(
-        self, run_id: Optional[str] = None, *, node_factory: Optional[_NodeFactory] = None
-    ) -> list:
-        """Read headers and nodes in insertion order with two indexed queries."""
-        if run_id is None:
-            # Keep orphaned leases visible even if there are no run headers.
-            headers = self._db.execute(
-                f"SELECT runs.* FROM ({_RECOVERY_IDS}) AS required "
-                "LEFT JOIN runs ON runs.run_id=required.run_id ORDER BY runs.rowid"
-            )
-        else:
-            headers = self._db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,))
-        records = {}
-        for row in headers:
-            if row["run_id"] is None:
-                raise JournalError("durable operation is missing its run")
-            _name(row["run_id"], "run ID")
-            record = dict(row, nodes=[])
-            if node_factory is not None:
-                key, fingerprint = record["idempotency_key"], record["fingerprint"]
-                if key is None and fingerprint is None:
-                    # Unkeyed recovery needs counts. Public get_run() still
-                    # returns all results, including records needing inspection.
-                    record["status_counts"] = Counter()
-                elif not (
-                    isinstance(key, str)
-                    and key.strip()
-                    and isinstance(fingerprint, str)
-                    and fingerprint.strip()
-                ):
-                    raise JournalError(
-                        "invalid durable submission identity for run " + record["run_id"]
-                    )
-            records[row["run_id"]] = record
-        if not records:
-            return []
+    def _node_rows(self, records: dict, *, recovery: bool):
+        """Fetch selected operations in insertion order without sorting payloads."""
         # Reuse the selected IDs. Repeating the recovery query can recheck a
         # long history of reconciliation evidence just to restore one run.
         limit = (
@@ -639,47 +635,104 @@ class SQLiteJournal:
             required, params = _RECOVERY_IDS, ()
         # Sort only integer row IDs, not potentially large output/checkpoint
         # payloads. Node IDs need not be in lexical order within a workflow.
+        projection = _NODE_COLUMNS if recovery else "*"
         rows = self._db.execute(
-            "SELECT * FROM nodes WHERE rowid IN ("
+            f"SELECT {projection} FROM nodes WHERE rowid IN ("
             f"SELECT rowid FROM nodes WHERE run_id IN ({required})) ORDER BY rowid",
             params,
         )
-        columns = tuple(column[0] for column in rows.description)
-        # Repeated immutable capability names can outlive this read in many
-        # retained handles. Keep the lookup table local to this batch.
+        rows.row_factory = None
+        return rows
+
+    def _run_headers(self, run_id: Optional[str], *, recovery: bool) -> dict:
+        if run_id is None:
+            # Keep orphaned leases visible even if there are no run headers.
+            headers = self._db.execute(
+                f"SELECT runs.* FROM ({_RECOVERY_IDS}) AS required "
+                "LEFT JOIN runs ON runs.run_id=required.run_id ORDER BY runs.rowid"
+            )
+        else:
+            headers = self._db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,))
+        headers.row_factory = None
+        columns = tuple(field[0] for field in headers.description)
+        records = {}
+        for values in headers:
+            record = dict(zip(columns, values))
+            if record["run_id"] is None:
+                raise JournalError("durable operation is missing its run")
+            _name(record["run_id"], "run ID")
+            record["nodes"] = []
+            if recovery:
+                key, fingerprint = record["idempotency_key"], record["fingerprint"]
+                if key is None and fingerprint is None:
+                    # Unkeyed recovery needs counts. Public get_run() still
+                    # returns all results, including records needing inspection.
+                    record["status_counts"] = Counter()
+                elif not (
+                    isinstance(key, str)
+                    and key.strip()
+                    and isinstance(fingerprint, str)
+                    and fingerprint.strip()
+                ):
+                    raise JournalError(
+                        "invalid durable submission identity for run "
+                        + record["run_id"]
+                    )
+            records[record["run_id"]] = record
+        return records
+
+    def _read_runs(
+        self,
+        run_id: Optional[str] = None,
+        *,
+        node_factory: Optional[_NodeFactory] = None,
+    ) -> list:
+        """Read headers and nodes in insertion order with two indexed queries."""
+        recovery = node_factory is not None
+        records = self._run_headers(run_id, recovery=recovery)
+        if not records:
+            return []
+        rows = self._node_rows(records, recovery=recovery)
+        columns = tuple(field[0] for field in rows.description)
+        run_column = columns.index("run_id")
+        lease_column = columns.index("lease_active")
         labels = {}
-        encoded_claims = object()
-        for row in rows:
-            node = dict(zip(columns, row))
-            record = records.get(node["run_id"])
+        previous_claims, cached = "{}", {}
+        for values in rows:
+            record = records.get(values[run_column])
             if record is None:
                 raise JournalError("durable operation is missing its run")
-            node["run_id"] = record["run_id"]
-            if "status_counts" not in record:
+            if values[lease_column] not in (0, 1):
+                raise JournalError("durable operation has an invalid lease flag")
+            if node_factory is not None:
+                node = node_factory(record, _NodeRow(*values))
+                if node is None:
+                    continue
+            else:
+                # Public reads return independent dictionaries with every field.
+                node = dict(zip(columns, values))
+                node["run_id"] = record["run_id"]
                 action = node["action"]
                 node["action"] = labels.setdefault(action, action)
                 version = node["action_version"]
                 if version is not None:
                     node["action_version"] = labels.setdefault(version, version)
-            node["output"] = _read_json(node["output"])
-            # Only recovery consumes claims read-only. Public records must
-            # always get independent dictionaries, including adjacent copies.
-            if node_factory is None or node["claims"] != encoded_claims:
-                encoded_claims = node["claims"]
-                decoded_claims = _read_json(encoded_claims)
-                if not isinstance(decoded_claims, dict):
-                    raise JournalError("durable operation has invalid resource claims")
-            node["claims"] = decoded_claims
-            node["checkpoint"] = _read_json(node["checkpoint"])
-            if node["lease_active"] not in (0, 1):
-                raise JournalError("durable operation has an invalid lease flag")
-            node["lease_active"] = bool(node["lease_active"])
-            # Recovery consumes each decoded row immediately. Public reads
-            # still return independent dictionaries with all audit fields.
-            if node_factory is not None:
-                node = node_factory(record, node)
-                if node is None:
-                    continue
+                status = node["status"]
+                node["status"] = labels.setdefault(status, status)
+                node["output"] = _read_json(node["output"])
+                encoded = node["claims"]
+                if encoded != previous_claims:
+                    claims = _read_claims(encoded)
+                    # A malformed legacy value might contain nested containers.
+                    # Share its decoded form only for scalar resource quantities.
+                    if all(type(units) is int for units in claims.values()):
+                        previous_claims = encoded
+                        cached = claims
+                    node["claims"] = claims
+                else:
+                    node["claims"] = cached.copy()
+                node["checkpoint"] = _read_json(node["checkpoint"])
+                node["lease_active"] = bool(node["lease_active"])
             record["nodes"].append(node)
         for run_id, record in records.items():
             count = (
