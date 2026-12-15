@@ -647,6 +647,57 @@ def test_failed_submission_does_not_reserve_a_key_or_exhaust_retention():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+def test_failed_driver_start_settles_work_accepted_by_its_factory(
+    tmp_path, durable, failure
+):
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        original = loop.get_task_factory()
+        graph = Workflow((Node("n", "record"),))
+        accepted, calls = [], []
+
+        async def record(context, inputs):
+            calls.append(context.operation_id)
+
+        def factory(loop, coroutine, **kwargs):
+            if coroutine.cr_code.co_name == "_schedule":
+                accepted.append(engine.submit(graph, idempotency_key="followup"))
+                raise failure("cannot start driver")
+            return asyncio.Task(coroutine, loop=loop, **kwargs)
+
+        path = tmp_path / "cell.db"
+        storage = SQLiteJournal(path) if durable else nullcontext()
+        with storage as journal:
+            engine = WorkflowEngine([Action("record", record)], journal=journal)
+            try:
+                loop.set_task_factory(factory)
+                with pytest.raises(failure, match="cannot start driver"):
+                    engine.submit(graph, idempotency_key="rejected")
+            finally:
+                loop.set_task_factory(original)
+                await engine.aclose(1)
+            (followup,) = accepted
+            assert (await followup.wait(1)).status is RunStatus.FAILED
+            assert engine.get_run_by_key("rejected") is None
+            assert engine.get_run_by_key("followup") is followup
+            assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 1
+            assert engine.scheduler_snapshot()["scheduler_error"]
+        if durable:
+            with SQLiteJournal(path) as journal:
+                async with WorkflowEngine(
+                    [Action("record", record)], journal=journal
+                ) as restored:
+                    assert restored.get_run_by_key("rejected") is None
+                    replay = restored.submit(graph, idempotency_key="followup")
+                    assert replay.run_id == followup.run_id
+                    assert (await replay.wait(1)).status is RunStatus.FAILED
+        assert not calls
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("failure_at", [1, 2, "second_claim"])
 def test_ready_queue_preparation_failure_releases_admission_and_allows_key_reuse(
     failure_at, monkeypatch

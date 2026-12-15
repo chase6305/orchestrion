@@ -360,6 +360,11 @@ class WorkflowEngine:
         ):
             self._driver_done(self._driver)
 
+    def _needs_driver(self) -> bool:
+        return not self._starting_driver and (
+            self._driver is None or self._driver.done()
+        )
+
     def _check_admission_open(self) -> None:
         self._check_driver()
         if self._closed:
@@ -525,9 +530,7 @@ class WorkflowEngine:
                 run._deadline_timer = self._loop.call_at(
                     run._deadline, self._expire_run, run
                 )
-            if not self._starting_driver and (
-                self._driver is None or self._driver.done()
-            ):
+            if self._needs_driver():
                 self._starting_driver = True
                 try:
                     self._driver = self._spawn(self._schedule())
@@ -550,12 +553,18 @@ class WorkflowEngine:
                 else:
                     log_error("%s", error)
                 return run
-            self._stop_run(run, "scheduler_start_failed")
-            self._finish_run(run)
-            if idempotency_key is not None:
-                self._record_journal("_prune_keys", (idempotency_key,), strict=True)
-                self._submissions.pop(idempotency_key)
-                self._prune_queue.remove(idempotency_key)
+            try:
+                self._stop_run(run, "scheduler_start_failed")
+                self._finish_run(run)
+                if idempotency_key is not None:
+                    self._record_journal("_prune_keys", (idempotency_key,), strict=True)
+                    self._submissions.pop(idempotency_key)
+                    self._prune_queue.remove(idempotency_key)
+            finally:
+                # A task factory can submit other runs before rejecting the
+                # driver they rely on. Their callers still need a result.
+                if self._runs and self._needs_driver():
+                    self._fail_scheduler("scheduler startup failed with pending runs")
             raise
         self._wake.set()
         return run

@@ -229,10 +229,11 @@ Admission rechecks engine state, capacity and key ownership after validation,
 retiring completed runs and creating the new handle. If a cleanup callback
 submits the same key first, the original caller gets that handle for an
 identical workflow or a conflict for a changed one. Failed initial queue
-preparation rolls back admission and its key. If a task factory fails after
-starting work, the engine keeps the accepted handle, real worker and resource
-claims in accounting; a startup error cannot make an active operation's key
-available for resubmission.
+preparation rolls back admission and its key. If a task factory submits
+more workflows and then fails to start their scheduler, the engine closes
+admission and fails those pending runs. Their handles and keys remain
+available for inspection. If a worker has already started, the engine
+continues tracking the worker, its handle and its resource claims.
 
 `max_idempotency_keys` defaults to 1024. Explicitly use
 `engine.prune_idempotency_keys(keep_last=...)` to forget settled keys. Active and
