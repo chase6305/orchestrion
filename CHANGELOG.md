@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Apply the input byte limit while copying bound outputs, so repeated references
+  can fail early without materializing the entire expanded payload.
 - Use plain SDK ticket and error text for remote confirmations and journal
   records. Ignore custom string comparisons that could release the wrong lease.
 - Match resource names, references and JSON fields by their stored text. Reject

@@ -22,6 +22,7 @@ from orchestrion.workflow import (
     Workflow,
     WorkflowEngine,
 )
+from orchestrion.workflow.compiler import resolve_inputs
 from orchestrion.workflow.model import _snapshot
 
 
@@ -187,6 +188,35 @@ def test_output_reference_budget_matches_its_json_preview():
     assert snapshot["target"] is reference
     with pytest.raises(PayloadLimitError):
         _snapshot({"target": reference}, references=True, max_bytes=size - 1)
+
+
+def test_binding_stops_copying_repeated_outputs_at_the_input_limit():
+    visited = []
+
+    class Source(list):
+        def __iter__(self):
+            for value in range(1000):
+                visited.append(value)
+                yield "x" * 16
+
+    inputs = {"samples": [OutputRef("source")] * 2}
+    with pytest.raises(PayloadLimitError):
+        resolve_inputs(inputs, {"source": Source()}, max_bytes=128)
+    assert 0 < len(visited) < 10
+
+
+def test_repeated_bindings_have_independent_copies_and_a_shared_byte_limit():
+    source = {"values": [{"sample": "x" * 80}]}
+    inputs = {"samples": [OutputRef("source", ("values", 0))] * 2}
+    expected = {"samples": source["values"] * 2}
+    size = len(json.dumps(expected, separators=(",", ":")))
+    with pytest.raises(PayloadLimitError):
+        resolve_inputs(inputs, {"source": source}, max_bytes=size - 1)
+    for limit in (size, None):
+        bound = resolve_inputs(inputs, {"source": source}, max_bytes=limit)
+        assert bound == expected
+        bound["samples"][0].clear()
+        assert bound["samples"][1] == source["values"][0] == {"sample": "x" * 80}
 
 
 def test_large_literal_is_rejected_before_io_and_does_not_reserve_key(tmp_path):

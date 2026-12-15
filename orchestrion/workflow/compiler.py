@@ -9,7 +9,15 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 from orchestrion.schema import CommandValidationError
 
 from .actions import Action
-from .model import Node, OutputRef, Resource, ResourceClaim, Workflow, _snapshot
+from .model import (
+    Node,
+    OutputRef,
+    Resource,
+    ResourceClaim,
+    Workflow,
+    _copy_payload,
+    _snapshot,
+)
 
 
 @dataclass(frozen=True)
@@ -160,7 +168,18 @@ def compile_workflow(
     return tuple(ordered)
 
 
-def resolve_inputs(value: Any, outputs: Mapping[str, Any]) -> Any:
+def resolve_inputs(
+    value: Any, outputs: Mapping[str, Any], *, max_bytes: Optional[int] = None
+) -> Any:
+    """Isolate every binding before a schema or handler can mutate it."""
+    # With a budget, borrow the engine's outputs until the bounded snapshot.
+    # Copying each reference first could expand a small template many times
+    # over its limit before we had a chance to reject it.
+    inputs = _bind_inputs(value, outputs, copy_outputs=max_bytes is None)
+    return inputs if max_bytes is None else _snapshot(inputs, max_bytes=max_bytes)
+
+
+def _bind_inputs(value: Any, outputs: Mapping[str, Any], copy_outputs: bool) -> Any:
     if isinstance(value, OutputRef):
         result = outputs[value.node_id]
         for index, part in enumerate(value.path):
@@ -179,11 +198,14 @@ def resolve_inputs(value: Any, outputs: Mapping[str, Any]) -> Any:
                         value.node_id, value.path[: index + 1], exc
                     )
                 ) from exc
-        return _snapshot(result)
+        return _copy_payload(result) if copy_outputs else result
     if isinstance(value, dict):
-        return {key: resolve_inputs(child, outputs) for key, child in value.items()}
+        return {
+            key: _bind_inputs(child, outputs, copy_outputs)
+            for key, child in value.items()
+        }
     if isinstance(value, list):
-        return [resolve_inputs(child, outputs) for child in value]
+        return [_bind_inputs(child, outputs, copy_outputs) for child in value]
     return value
 
 

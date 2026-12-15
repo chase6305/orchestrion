@@ -1194,9 +1194,8 @@ class WorkflowEngine:
         inputs = resolve_inputs(
             node.inputs,
             {key: run._results[key].output for key in item.dependencies},
+            max_bytes=self._max_input_bytes,
         )
-        if self._max_input_bytes is not None:
-            inputs = _snapshot(inputs, max_bytes=self._max_input_bytes)
         action = self._actions[node.action]
         if action.input_schema is not None:
             inputs = action.input_schema.validate(inputs)
