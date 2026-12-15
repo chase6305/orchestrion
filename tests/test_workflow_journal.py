@@ -1057,6 +1057,84 @@ def test_slow_commit_cannot_dispatch_an_expired_device_command(tmp_path, budget_
     asyncio.run(scenario())
 
 
+def test_admission_reuses_action_claims_without_losing_node_overrides(tmp_path):
+    async def scenario():
+        actions = [
+            Action("move", echo, (ResourceClaim("arm"),)),
+            Action("read", echo),
+        ]
+        workflow = Workflow((
+            Node("a", "move"),
+            Node("b", "move"),
+            Node("c", "move", claims=(ResourceClaim("arm", 2),)),
+            Node("d", "read"),
+            Node("e", "move"),
+        ))
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                actions, [Resource("arm", 2)], journal=journal
+            ) as engine:
+                with patch.object(
+                    journal_module, "_json", wraps=journal_module._json
+                ) as encode:
+                    run = engine.submit(workflow)
+                encoded = [call.args[0] for call in encode.call_args_list]
+                assert encoded.count({"arm": 1}) == 2
+                assert run.cancel()
+                await run.wait(2)
+                nodes = journal.get_run(run.run_id)["nodes"]
+                assert [node["claims"] for node in nodes] == [
+                    {"arm": 1}, {"arm": 1}, {"arm": 2}, {}, {"arm": 1}
+                ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("insert", ["runs", "nodes WHEN NEW.node_id='b'", "events"])
+def test_ignored_journal_inserts_abort_admission(tmp_path, insert):
+    async def scenario():
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                journal._db.execute(
+                    f"CREATE TEMP TRIGGER ignore_insert BEFORE INSERT ON {insert} "
+                    "BEGIN SELECT RAISE(IGNORE); END"
+                )
+                with pytest.raises(JournalError, match="missing durable"):
+                    engine.submit(
+                        Workflow((Node("a", "echo"), Node("b", "echo"))),
+                        idempotency_key="once",
+                    )
+                assert engine.get_run_by_key("once") is None
+                assert journal._load() == []
+                assert not journal._event_counts
+
+    asyncio.run(scenario())
+
+
+def test_partial_key_pruning_keeps_all_keys_in_memory_and_on_disk(tmp_path):
+    async def scenario():
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                workflow = Workflow((Node("a", "echo"),))
+                for key in ("a", "b"):
+                    await engine.submit(workflow, idempotency_key=key).wait(2)
+                journal._db.execute(
+                    "CREATE TEMP TRIGGER ignore_prune BEFORE UPDATE ON runs "
+                    "WHEN OLD.idempotency_key='b' BEGIN SELECT RAISE(IGNORE); END"
+                )
+                with pytest.raises(JournalError, match="during key pruning"):
+                    engine.prune_idempotency_keys(0)
+                for key in ("a", "b"):
+                    run = engine.get_run_by_key(key)
+                    assert journal.get_run(run.run_id)["idempotency_key"] == key
+
+    asyncio.run(scenario())
+
+
 def test_checkpoint_is_encoded_once_and_read_as_independent_json(tmp_path):
     ticket = {"id": "设备/42", "meta": ["null", None, {}, False]}
 

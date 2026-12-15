@@ -108,6 +108,23 @@ def _read_json(value: Optional[str]) -> Any:
     return json.loads(value)
 
 
+def _pending_nodes(run_id: str, compiled) -> Iterator[tuple]:
+    """Reuse adjacent immutable action claims without retaining a graph cache."""
+    previous, encoded = (), "{}"
+    for item in compiled:
+        if item.claims is not previous:
+            previous = item.claims
+            encoded = _json({claim.resource: claim.units for claim in previous})
+        yield (
+            run_id,
+            item.node.node_id,
+            item.node.action,
+            item.action_version,
+            "pending",
+            encoded,
+        )
+
+
 class SQLiteJournal:
     """Caller-owned durable history for one WorkflowEngine, on one thread.
 
@@ -297,10 +314,12 @@ class SQLiteJournal:
     def _event(
         self, db, run_id, node_id, kind, detail=None, *, trim=True, encoded=False
     ) -> None:
-        db.execute(
+        cursor = db.execute(
             "INSERT INTO events(run_id,node_id,kind,timestamp,detail) VALUES(?,?,?,?,?)",
             (run_id, node_id, kind, time.time(), detail if encoded else _json(detail)),
         )
+        if cursor.rowcount != 1:
+            raise JournalError("missing durable audit event: " + kind)
         if run_id in self._event_counts:
             self._event_counts[run_id] += 1
         if trim:
@@ -328,7 +347,7 @@ class SQLiteJournal:
 
     def _admit(self, run, compiled, fingerprint) -> None:
         with self._transaction() as db:
-            db.execute(
+            cursor = db.execute(
                 "INSERT INTO runs(run_id,idempotency_key,fingerprint,status,submitted_at,node_count) "
                 "VALUES(?,?,?,?,?,?)",
                 (
@@ -340,21 +359,15 @@ class SQLiteJournal:
                     len(compiled),
                 ),
             )
-            db.executemany(
+            if cursor.rowcount != 1:
+                raise JournalError("missing durable run during admission")
+            cursor = db.executemany(
                 "INSERT INTO nodes(run_id,node_id,action,action_version,status,claims) "
                 "VALUES(?,?,?,?,?,?)",
-                (
-                    (
-                        run.run_id,
-                        item.node.node_id,
-                        item.node.action,
-                        item.action_version,
-                        "pending",
-                        _json({claim.resource: claim.units for claim in item.claims}),
-                    )
-                    for item in compiled
-                ),
+                _pending_nodes(run.run_id, compiled),
             )
+            if cursor.rowcount != len(compiled):
+                raise JournalError("missing durable operations during admission")
             self._event_counts[run.run_id] = 0
             self._event(db, run.run_id, None, "admitted")
 
@@ -465,11 +478,13 @@ class SQLiteJournal:
 
     def _prune_keys(self, keys) -> None:
         with self._transaction() as db:
-            db.executemany(
+            cursor = db.executemany(
                 "UPDATE runs SET idempotency_key=NULL, fingerprint=NULL "
                 "WHERE idempotency_key=?",
                 ((key,) for key in keys),
             )
+            if cursor.rowcount != len(keys):
+                raise JournalError("missing durable submission during key pruning")
 
     def _load(self, *, node_factory: Optional[_NodeFactory] = None) -> list:
         """Load keyed history and all unfinished/unreconciled device work."""
