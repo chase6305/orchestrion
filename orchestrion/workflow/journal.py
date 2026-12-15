@@ -12,6 +12,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import time
 import weakref
 from collections import Counter
@@ -39,6 +40,7 @@ except ImportError:
 _APPLICATION_ID = 0x4F524348
 _VERSION = 1
 _MAX_ROWID = (1 << 63) - 1
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"), ensure_ascii=True)
 _STATUS_DETAILS = {
     _ENCODER.encode(status.value): status.value
@@ -120,6 +122,19 @@ class JournalError(RuntimeError):
 
 class JournalInUse(JournalError):
     """Another journal owner already holds this database's lifetime lock."""
+
+
+def _check_journal_text(value: str, label: str) -> None:
+    """Reject unencodable identifiers and evidence before a SQLite write."""
+    if not value.isascii() and _SURROGATE.search(value):
+        raise ValueError(f"{label} must be valid UTF-8 text for SQLite")
+
+
+def _journal_diagnostic(value: str) -> str:
+    """A filename decoded with surrogateescape must not lose a device result."""
+    if value.isascii() or not _SURROGATE.search(value):
+        return value
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _json(value: Any) -> str:

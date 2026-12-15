@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject invalid UTF-8 in durable identifiers and evidence before writing to
+  SQLite. Escape undecodable diagnostics so they cannot prevent a result commit.
 - Isolate templates retained by input validators before computing submission
   fingerprints. Reject oversized rewrites before admitting any node.
 - Apply the input byte limit while copying bound outputs, so repeated references

@@ -30,7 +30,12 @@ from .compiler import (
 )
 from .diagnostics import scheduler_snapshot
 from .dispatch import DispatchBarrier
-from .journal import JournalError, SQLiteJournal
+from .journal import (
+    JournalError,
+    SQLiteJournal,
+    _check_journal_text,
+    _journal_diagnostic,
+)
 from .model import (
     ActionCancelled,
     ActionOutcome,
@@ -374,8 +379,7 @@ class WorkflowEngine:
             },
         }
 
-    def validate(self, workflow: Workflow) -> Dict[str, Any]:
-        """Compile a proposal without starting actions; return its normalized graph."""
+    def _compile(self, workflow: Workflow) -> Tuple[CompiledNode, ...]:
         compiled = compile_workflow(
             workflow,
             self._actions,
@@ -383,6 +387,17 @@ class WorkflowEngine:
             self._max_nodes,
             self._max_input_bytes,
         )
+        if self._journal is not None:
+            for item in compiled:
+                _check_journal_text(item.node.node_id, "node ID")
+                _check_journal_text(item.node.action, "action name")
+                if item.action_version is not None:
+                    _check_journal_text(item.action_version, "action version")
+        return compiled
+
+    def validate(self, workflow: Workflow) -> Dict[str, Any]:
+        """Compile a proposal without starting actions; return its normalized graph."""
+        compiled = self._compile(workflow)
         return {
             "failure_policy": workflow.failure_policy.value,
             "timeout": workflow.timeout,
@@ -416,16 +431,12 @@ class WorkflowEngine:
         self._check_admission_open()
         if idempotency_key is not None:
             idempotency_key = _name(idempotency_key, "idempotency_key")
+            if self._journal is not None:
+                _check_journal_text(idempotency_key, "idempotency_key")
         compiled = None
         fingerprint = None
         if idempotency_key is not None:
-            compiled = compile_workflow(
-                workflow,
-                self._actions,
-                self._resources,
-                self._max_nodes,
-                self._max_input_bytes,
-            )
+            compiled = self._compile(workflow)
             self._check_admission_open()
             fingerprint = submission_fingerprint(workflow, compiled)
             retained = self._submissions.get(idempotency_key)
@@ -441,13 +452,7 @@ class WorkflowEngine:
                 )
         self._check_active_run_capacity()
         if compiled is None:
-            compiled = compile_workflow(
-                workflow,
-                self._actions,
-                self._resources,
-                self._max_nodes,
-                self._max_input_bytes,
-            )
+            compiled = self._compile(workflow)
             # A validator can invoke lifecycle APIs or submit follow-up work.
             self._check_admission_open()
             self._check_active_run_capacity()
@@ -570,6 +575,8 @@ class WorkflowEngine:
         """
         self._check_loop()
         evidence = _name(evidence, "quiescence evidence")
+        if self._journal is not None:
+            _check_journal_text(evidence, "quiescence evidence")
         if not isinstance(operation_id, str):
             raise KeyError(operation_id)
         operation_id = str.__str__(operation_id)
@@ -1288,6 +1295,8 @@ class WorkflowEngine:
             else:
                 status = NodeStatus.CANCELLED
             error = error or context.cancel_reason
+        if self._journal is not None and error is not None:
+            error = _journal_diagnostic(error)
         if status == NodeStatus.UNKNOWN:
             owner = run._hold_operations()
             self._quarantined[context.operation_id] = (owner, node.node_id)

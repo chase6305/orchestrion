@@ -225,6 +225,13 @@ change these values on disk. Failure policies and journal modes also use the
 underlying text. Pass the string returned by `run.operation_id(node_id)`
 when confirming an operation.
 
+SQLite text columns require UTF-8. Durable node IDs, action names and versions,
+submission keys and reconciliation evidence containing surrogate code points
+raise `ValueError` before the write. You can correct the input and retry on the
+same engine. Diagnostic messages instead escape these code points as visible
+text such as `\udcff`, so an undecodable filename cannot erase a confirmed
+outcome or prevent an unknown result from being recorded.
+
 The submission key and fingerprint must either both be absent or both be
 nonblank text. An invalid pair blocks recovery and remains protected from
 pruning. Use the run ID in the error to inspect `journal.get_run(run_id)`.
@@ -334,8 +341,8 @@ queries, cancellation and receipt matching. An opaque ticket must survive JSON
 encoding and decoding unchanged. A blank ticket or a literal pair of surrogate
 code points leaves the operation `UNKNOWN` without a checkpoint or query.
 Normal Unicode characters are valid. A receipt for a different ticket cannot
-release the lease. The engine reads action and
-operation status labels as plain text before looking up the corresponding enum.
+release the lease. The engine reads action and operation status labels as
+plain text before looking up the corresponding enum.
 An SDK's custom equality check cannot turn `unknown` into `succeeded`.
 Error messages retain their underlying text across journal writes.
 Backend I/O must be bounded. Checkpoints replace previous metadata and have a

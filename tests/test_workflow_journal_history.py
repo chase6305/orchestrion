@@ -86,6 +86,74 @@ def test_json_text_matches_live_commands_checkpoints_and_keyed_replay(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("field", ["node", "action", "version", "key"])
+def test_invalid_sqlite_text_does_not_close_admission(tmp_path, field):
+    invalid = "name-\udcff"
+    action = invalid if field == "action" else "other"
+    node_id = invalid if field == "node" else "n"
+    key = invalid if field == "key" else "once"
+    actions = [
+        Action("echo", echo),
+        Action(action, echo, version=invalid if field == "version" else None),
+    ]
+
+    async def scenario():
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(actions, journal=journal) as engine:
+                bad = Workflow((Node(node_id, action),))
+                if field != "key":
+                    with pytest.raises(ValueError, match="UTF-8"):
+                        engine.validate(bad)
+                with pytest.raises(ValueError, match="UTF-8"):
+                    engine.submit(bad, idempotency_key=key)
+                assert journal._load() == []
+                assert engine.scheduler_snapshot()["journal_error"] is None
+                good = Workflow((Node("n", "echo"),))
+                run = engine.submit(good, idempotency_key="once")
+                assert (await run.wait(1)).status is RunStatus.SUCCEEDED
+
+    asyncio.run(scenario())
+
+
+def test_sqlite_escapes_diagnostics_but_requires_exact_evidence(tmp_path):
+    path = tmp_path / "cell.db"
+    resources = [Resource("arm", 2)]
+
+    async def report(context, inputs):
+        if context.node_id == "failed":
+            raise FileNotFoundError("文件-\udcff")
+        raise ExecutionUncertain("设备-\udcff")
+
+    async def scenario():
+        action = Action("report", report, (ResourceClaim("arm"),))
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([action], resources, journal=journal) as engine:
+                run = engine.submit(
+                    Workflow(
+                        (Node("failed", "report"), Node("lost", "report")),
+                        failure_policy=FailurePolicy.CONTINUE_INDEPENDENT,
+                    ),
+                    idempotency_key="once",
+                )
+                result = await run.wait(1)
+                assert result.nodes["failed"].status is NodeStatus.FAILED
+                assert result.nodes["failed"].error.endswith("文件-\\udcff")
+                assert result.nodes["lost"].status is NodeStatus.UNKNOWN
+                assert result.nodes["lost"].error.endswith("设备-\\udcff")
+                assert engine.scheduler_snapshot()["journal_error"] is None
+                operation = run.operation_id("lost")
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([], resources, journal=journal) as engine:
+                assert engine.get_run_by_key("once").snapshot() == result
+                with pytest.raises(ValueError, match="UTF-8"):
+                    engine.confirm_quiescent(operation, evidence="idle-\udcff")
+                assert engine.resource_snapshot()["resources"]["arm"]["used"] == 1
+                engine.confirm_quiescent(operation, evidence="已停止")
+                assert engine.resource_snapshot()["resources"]["arm"]["used"] == 0
+
+    asyncio.run(scenario())
+
+
 def test_output_paths_and_fields_match_the_durable_submission(tmp_path):
     class Field(str):
         def __hash__(self):
