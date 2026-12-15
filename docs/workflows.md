@@ -219,10 +219,11 @@ execution snapshots raise `ValueError`. Validation happens before reserving a
 key; replay does not restart deadlines. Retrieve handles with
 `engine.get_run_by_key(key)`.
 
-Fingerprinting encodes a few nodes at a time in compiled order. This reduces
-temporary allocations for large graphs and preserves version 1 submission
-keys and nested workflow versions. A single large input still contributes its
-full encoded size.
+Fingerprinting encodes nodes in compiled order. It groups wide arrays and
+objects into smaller batches, preserving the exact version 1 JSON bytes for
+submission keys and nested workflow versions. This reduces temporary
+allocations without imposing a new size limit. Sorting still needs the
+keys of one object, and a large string is encoded in full.
 
 Admission rechecks engine state, capacity and key ownership after validation,
 retiring completed runs and creating the new handle. If a cleanup callback

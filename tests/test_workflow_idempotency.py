@@ -55,7 +55,9 @@ def test_one_workflow_snapshot_controls_limits_replay_and_failure_policy():
         expected = Workflow(nodes, timeout=5)
 
         def current():
-            fields.update(nodes=nodes, failure_policy=FailurePolicy.FAIL_FAST, timeout=5)
+            fields.update(
+                nodes=nodes, failure_policy=FailurePolicy.FAIL_FAST, timeout=5
+            )
             return plan
 
         async with WorkflowEngine(
@@ -372,6 +374,36 @@ def test_fingerprint_matches_v1_json_across_node_batches(count):
         )
     workflow = Workflow(tuple(nodes), timeout=45)
     original = json.dumps(["fail_fast", 45, rows], separators=(",", ":"))
+    actual = submission_fingerprint(workflow, engine._compile(workflow))
+    assert actual == sha256(original.encode("ascii")).hexdigest()
+
+
+@pytest.mark.parametrize("width", [128, 129, 256, 257])
+def test_fingerprint_preserves_v1_bytes_across_nested_input_batches(width):
+    engine = WorkflowEngine([Action("echo", echo)])
+    values = {f"值-{i}": i for i in reversed(range(width))}
+    fields = [[key, ["value", values[key]]] for key in sorted(values)]
+    data = [False] * (width - 1) + [values]
+    tagged = [["value", False]] * (width - 1) + [["object", fields]]
+    workflow = Workflow((Node("n", "echo", {"rows": data, "end": -0.0}),))
+    inputs = ["object", [["end", ["value", -0.0]], ["rows", ["array", tagged]]]]
+    row = ["n", "echo", None, inputs, [], [], 0, None, None]
+    original = json.dumps(["fail_fast", None, [row]], separators=(",", ":"))
+    actual = submission_fingerprint(workflow, engine._compile(workflow))
+    assert actual == sha256(original.encode("ascii")).hexdigest()
+
+
+def test_fingerprint_streaming_preserves_deep_template_nesting():
+    engine = WorkflowEngine([Action("echo", echo)])
+    data = list(range(129))
+    tagged = json.dumps(["array", [["value", i] for i in data]], separators=(",", ":"))
+    # One input level becomes three arrays in the v1 encoding.
+    depth = 360
+    for _ in range(depth):
+        data = {"x": data}
+    tagged = '["object",[["x",' * depth + tagged + "]]]" * depth
+    workflow = Workflow((Node("n", "echo", data),))
+    original = '["fail_fast",null,[["n","echo",null,' + tagged + ",[],[],0,null,null]]]"
     actual = submission_fingerprint(workflow, engine._compile(workflow))
     assert actual == sha256(original.encode("ascii")).hexdigest()
 

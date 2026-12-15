@@ -3,6 +3,7 @@
 from collections import defaultdict, deque
 from dataclasses import dataclass, fields, replace
 from hashlib import sha256
+from itertools import islice
 from json import JSONEncoder
 from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple, Union
 
@@ -305,58 +306,143 @@ def describe_inputs(value: Any) -> Any:
     return value
 
 
-_FINGERPRINT_ENCODER = JSONEncoder(allow_nan=False, separators=(",", ":"))
+# All inputs are isolated acyclic snapshots. Tags add only fresh arrays.
+_FINGERPRINT_ENCODER = JSONEncoder(
+    allow_nan=False, separators=(",", ":"), check_circular=False
+)
+_INPUT_BATCH_SIZE = 128
 _FINGERPRINT_BATCH_SIZE = 16
-
-
-def _tag_input(value: Any) -> tuple:
-    """Distinguish references from literal preview-shaped JSON in the digest."""
-    if type(value) is dict:
-        return ("object", [(key, _tag_input(value[key])) for key in sorted(value)])
-    if type(value) is list:
-        return ("array", [_tag_input(child) for child in value])
-    if isinstance(value, OutputRef):
-        return ("reference", value.node_id, value.path)
-    return ("value", value)
-
-
-def _fingerprint_node(item: CompiledNode) -> tuple:
-    return (
-        item.node_id,
-        item.action,
-        item.action_version,
-        _tag_input(item.inputs) if item.inputs else ("object", ()),
-        sorted(item.dependencies) if len(item.dependencies) > 1 else item.dependencies,
-        [(claim.resource, claim.units) for claim in item.claims] if item.claims else (),
-        item.priority,
-        item.timeout,
-        item.stop_timeout,
-    )
 
 
 def _fingerprint_bytes(value: Any) -> bytes:
     return _FINGERPRINT_ENCODER.encode(value).encode("ascii")
 
 
+class _FingerprintArray:
+    """Array whose nested tags need to be emitted in several pieces."""
+
+    __slots__ = ("items", "size")
+
+    def __init__(self, items, size: int = _INPUT_BATCH_SIZE) -> None:
+        self.items = iter(items)
+        self.size = size
+
+    @classmethod
+    def tagged(cls, kind: str, items) -> "_FingerprintArray":
+        """Represent a v1 container as [kind, [items...]]."""
+        return cls((kind, cls(items)))
+
+    def __iter__(self):
+        yield b"["
+        first = True
+        while group := list(islice(self.items, self.size)):
+            if not first:
+                yield b","
+            if any(type(part) is _FingerprintArray for part in group):
+                for index, part in enumerate(group):
+                    if index:
+                        yield b","
+                    yield (
+                        part
+                        if type(part) is _FingerprintArray
+                        else _fingerprint_bytes(part)
+                    )
+            else:
+                # Drop only the outer brackets. Commas between groups are explicit.
+                yield memoryview(_fingerprint_bytes(group))[1:-1]
+            first = False
+            del group  # Release the tags before filling the next group.
+        yield b"]"
+
+    def write(self, update) -> None:
+        # V1 adds several arrays per input level. Traverse deferred groups
+        # iteratively so these wrappers don't reduce the usable nesting depth.
+        pending = [iter(self)]
+        while pending:
+            part = next(pending[-1], None)
+            if part is None:
+                pending.pop()
+            elif type(part) is _FingerprintArray:
+                pending.append(iter(part))
+            else:
+                update(part)
+
+
+def _fingerprint_field(pair):
+    return _FingerprintArray(pair) if type(pair[1]) is _FingerprintArray else pair
+
+
+class _FingerprintTags:
+    """Tag v1 inputs, keeping small siblings on the ordinary JSON encoder."""
+
+    def __init__(self) -> None:
+        self.deferred_count = 0
+
+    def _fields(self, value):
+        for key in sorted(value):
+            yield _fingerprint_field((key, self.tag(value[key])))
+
+    def tag(self, value: Any):
+        # Defer wide children and wrap just their ancestors. Comparing the
+        # count before and after tagging avoids a second walk of small inputs.
+        if type(value) is dict:
+            if len(value) > _INPUT_BATCH_SIZE:
+                self.deferred_count += 1
+                return _FingerprintArray.tagged("object", self._fields(value))
+            before = self.deferred_count
+            fields = [(key, self.tag(value[key])) for key in sorted(value)]
+            if before != self.deferred_count:
+                return _FingerprintArray.tagged(
+                    "object", map(_fingerprint_field, fields)
+                )
+            return ("object", fields)
+        if type(value) is list:
+            if len(value) > _INPUT_BATCH_SIZE:
+                self.deferred_count += 1
+                return _FingerprintArray.tagged("array", map(self.tag, value))
+            before = self.deferred_count
+            children = [self.tag(child) for child in value]
+            if before != self.deferred_count:
+                return _FingerprintArray.tagged("array", children)
+            return ("array", children)
+        if isinstance(value, OutputRef):
+            return ("reference", value.node_id, value.path)
+        return ("value", value)
+
+    def node(self, item: CompiledNode):
+        inputs = self.tag(item.inputs) if item.inputs else ("object", ())
+        parts = (
+            item.node_id,
+            item.action,
+            item.action_version,
+            inputs,
+            sorted(item.dependencies)
+            if len(item.dependencies) > 1
+            else item.dependencies,
+            [(claim.resource, claim.units) for claim in item.claims]
+            if item.claims
+            else (),
+            item.priority,
+            item.timeout,
+            item.stop_timeout,
+        )
+        return _FingerprintArray(parts) if type(inputs) is _FingerprintArray else parts
+
+
 def submission_fingerprint(
     workflow: Union[Workflow, WorkflowSettings], compiled: Tuple[CompiledNode, ...]
 ) -> str:
     """Hash the v1 JSON definition in FIFO order, tagging one batch at a time."""
+    tagger = _FingerprintTags()
+    rows = map(tagger.node, compiled)
     header = (workflow.failure_policy.value, workflow.timeout)
-    size = _FINGERPRINT_BATCH_SIZE
-    if len(compiled) <= size:
-        definition = (*header, [_fingerprint_node(item) for item in compiled])
-        return sha256(_fingerprint_bytes(definition)).hexdigest()
-
+    if len(compiled) <= _FINGERPRINT_BATCH_SIZE:
+        rows = list(rows)
+        if not tagger.deferred_count:
+            return sha256(_fingerprint_bytes((*header, rows))).hexdigest()
     # Preserve the exact [policy,timeout,[node,...]] bytes of existing keys.
-    # Omit the header's closing bracket and each batch's outer brackets.
     digest = sha256(_fingerprint_bytes(header)[:-1])
-    digest.update(b",[")
-    for start in range(0, len(compiled), size):
-        if start:
-            digest.update(b",")
-        batch = compiled[start : start + size]
-        encoded = _fingerprint_bytes([_fingerprint_node(item) for item in batch])
-        digest.update(memoryview(encoded)[1:-1])
-    digest.update(b"]]")
+    digest.update(b",")
+    _FingerprintArray(rows, _FINGERPRINT_BATCH_SIZE).write(digest.update)
+    digest.update(b"]")
     return digest.hexdigest()
