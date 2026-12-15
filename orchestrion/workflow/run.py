@@ -130,7 +130,7 @@ class WorkflowRun:
         run._recovered_at = time.time()
         run._sequence = len(run._results)
         run._cancelled = run._failed_fast = False
-        run._status = RunStatus(record["status"])
+        run._status = record["status"]
         # A terminal snapshot never needs a waiter or an event-loop callback.
         run._done = None
         return run

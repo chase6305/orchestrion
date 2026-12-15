@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from json import loads
 from json.encoder import encode_basestring_ascii
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
+from typing import Any, Callable, Collection, Dict, Mapping, Optional, Tuple, Union
 from urllib.parse import quote
 
 _SURROGATE_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
@@ -431,7 +431,7 @@ class RunStatus(str, Enum):
     NEEDS_ATTENTION = "needs_attention"
 
 
-def _run_status(statuses: set[NodeStatus]) -> RunStatus:
+def _run_status(statuses: Collection[NodeStatus]) -> RunStatus:
     """Use the same terminal outcome for live completion and journal recovery."""
     if NodeStatus.UNKNOWN in statuses:
         return RunStatus.NEEDS_ATTENTION

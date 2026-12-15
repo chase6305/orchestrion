@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 
 _NODE_STATUSES = {status.value: status for status in NodeStatus}
+_RUN_STATUSES = {status.value: status for status in RunStatus}
 
 
 def _durable_status(node: _NodeRow) -> NodeStatus:
@@ -131,18 +132,20 @@ def restore_journal(engine: "WorkflowEngine") -> None:
     used = dict.fromkeys(engine._resources, 0)
     interrupted = []
     for record in records:
-        run_status = RunStatus(record["status"])
+        run_status = _RUN_STATUSES.get(record["status"])
+        if run_status is None:
+            raise JournalError("invalid durable run status")
         statuses = (
-            set(record["status_counts"])
+            record["status_counts"]
             if "status_counts" in record
             else {node.status for node in record["nodes"]}
         )
         outcome = _run_status(statuses)
         if record["finished_at"] is None:
-            record["status"] = outcome.value
             interrupted.append((record["run_id"], outcome, record.pop("updates", {})))
         elif run_status != outcome:
             raise JournalError("durable run outcome disagrees with its operations")
+        record["status"] = outcome
         for _, claims in record.get("leases", ()):
             check_claims(claims, engine._resources)
             for claim in claims:

@@ -1618,6 +1618,7 @@ def test_fault_mid_graph_stop_rolls_back_entire_durable_transition(tmp_path, sto
             "inconsistent operation",
         ),
         ("UPDATE runs SET status='succeeded'", "outcome disagrees"),
+        ("UPDATE runs SET status='invalid'", "invalid durable run status"),
     ],
 )
 @pytest.mark.parametrize("key", [None, "key"])

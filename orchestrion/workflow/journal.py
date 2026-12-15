@@ -69,6 +69,10 @@ class _NodeRow(NamedTuple):
     reconciliation_evidence: Optional[str]
 
 
+_RUN_COLUMNS = (
+    "runs.run_id, runs.idempotency_key, runs.fingerprint, runs.status, "
+    "runs.node_count, runs.finished_at"
+)
 _NODE_COLUMNS = ",".join(_NodeRow._fields)
 _NodeFactory = Callable[[dict, _NodeRow], Optional[NodeResult]]
 
@@ -108,11 +112,25 @@ _UNRESOLVED_NODE = f"""
         OR NOT has_reconciliation(reconciled_at, reconciliation_evidence)
     )
 """
+_RECOVERY_RUN = f"({_TRACKED_RUN}) AND ({_RETAINED_RUN} OR {_MISSING_OPERATION})"
 _RECOVERY_IDS = f"""
-    SELECT run_id FROM runs
-    WHERE ({_TRACKED_RUN}) AND ({_RETAINED_RUN} OR {_MISSING_OPERATION})
+    SELECT run_id FROM runs WHERE {_RECOVERY_RUN}
     UNION
     SELECT run_id FROM nodes WHERE {_UNRESOLVED_NODE}
+"""
+# Sort and deduplicate integer IDs before fetching keys and fingerprints.
+# Ordering a bare rowid can lead SQLite to scan all runs for an empty result.
+# The cast lets it use the sparse recovery index. Both LEFT JOINs preserve a
+# missing header as a NULL record so an orphaned lease still blocks recovery.
+_RECOVERY_SOURCE = f"""
+    FROM (
+        SELECT CAST(rowid AS INTEGER) AS id FROM runs WHERE {_RECOVERY_RUN}
+        UNION
+        SELECT runs.rowid
+        FROM (SELECT DISTINCT run_id FROM nodes WHERE {_UNRESOLVED_NODE}) AS active
+        LEFT JOIN runs ON runs.run_id=active.run_id
+    ) AS required
+    LEFT JOIN runs ON runs.rowid=required.id ORDER BY required.id
 """
 
 
@@ -687,25 +705,32 @@ class SQLiteJournal:
         return rows
 
     def _run_headers(self, run_id: Optional[str], *, recovery: bool) -> dict:
+        projection = _RUN_COLUMNS if recovery else "runs.*"
         if run_id is None:
-            # Keep orphaned leases visible even if there are no run headers.
-            headers = self._db.execute(
-                f"SELECT runs.* FROM ({_RECOVERY_IDS}) AS required "
-                "LEFT JOIN runs ON runs.run_id=required.run_id ORDER BY runs.rowid"
-            )
+            headers = self._db.execute(f"SELECT {projection} {_RECOVERY_SOURCE}")
         else:
-            headers = self._db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,))
+            headers = self._db.execute(
+                f"SELECT {projection} FROM runs WHERE run_id=?", (run_id,)
+            )
         headers.row_factory = None
         columns = tuple(field[0] for field in headers.description)
+        run_column = columns.index("run_id")
         records = {}
         for values in headers:
-            record = dict(zip(columns, values))
-            if record["run_id"] is None:
+            identity = values[run_column]
+            if identity is None:
                 raise JournalError("durable operation is missing its run")
-            _name(record["run_id"], "run ID")
-            record["nodes"] = []
+            _name(identity, "run ID")
             if recovery:
-                key, fingerprint = record["idempotency_key"], record["fingerprint"]
+                _, key, fingerprint, status, count, finished = values
+                record = {
+                    "run_id": identity,
+                    "idempotency_key": key,
+                    "fingerprint": fingerprint,
+                    "status": status,
+                    "node_count": count,
+                    "finished_at": finished,
+                }
                 if key is None and fingerprint is None:
                     # Unkeyed recovery needs counts. Public get_run() still
                     # returns all results, including records needing inspection.
@@ -717,10 +742,12 @@ class SQLiteJournal:
                     and fingerprint.strip()
                 ):
                     raise JournalError(
-                        "invalid durable submission identity for run "
-                        + record["run_id"]
+                        "invalid durable submission identity for run " + identity
                     )
-            records[record["run_id"]] = record
+            else:
+                record = dict(zip(columns, values))
+            record["nodes"] = []
+            records[identity] = record
         return records
 
     def _read_runs(

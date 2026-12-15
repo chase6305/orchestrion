@@ -690,13 +690,17 @@ def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
                 return expected
 
     expected = asyncio.run(create())
-    # Simulate a version 1 file created before the recovery indexes existed.
+    # Simulate a v1 file with an extra audit field and no recovery indexes.
     with sqlite3.connect(path) as db:
         db.execute("DROP INDEX recovery_runs")
         db.execute("DROP INDEX recovery_nodes")
+        db.execute("ALTER TABLE runs ADD COLUMN station TEXT DEFAULT 'cell'")
     db.close()
+    for record in expected:
+        record["station"] = "cell"
     with SQLiteJournal(path) as journal:
         assert journal._db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert journal.get_run(expected[0]["run_id"]) == expected[0]
         queries = []
         journal._db.set_trace_callback(queries.append)
         try:
@@ -718,6 +722,7 @@ def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
                 assert oldest.snapshot().nodes["z"].output == {"key": "z"}
                 run = engine.get_run_by_key("m")
                 newest = run.snapshot()
+                assert newest.status is RunStatus.SUCCEEDED
                 assert list(newest.nodes) == ["z", "a"]
                 assert newest.nodes == run._results
                 assert newest.nodes["z"] is not run._results["z"]
