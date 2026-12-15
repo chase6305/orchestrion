@@ -15,9 +15,9 @@ import time
 import weakref
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, Optional, Union
+from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Union
 
-from .model import NodeResult, NodeStatus, RunStatus, _name, _positive_int, _run_status
+from .model import NodeResult, NodeStatus, RunStatus, _name, _positive_int
 
 try:
     import sqlite3
@@ -30,6 +30,7 @@ _APPLICATION_ID = 0x4F524348
 _VERSION = 1
 _MAX_ROWID = (1 << 63) - 1
 _ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"), ensure_ascii=True)
+_NodeFactory = Callable[[dict, dict], NodeResult]
 
 # Keep Python functions out of the on-disk indexes so existing v1 writers can
 # still use the database. Recovery and pruning share the same protected IDs.
@@ -465,15 +466,17 @@ class SQLiteJournal:
                 ((key,) for key in keys),
             )
 
-    def _load(self) -> list:
+    def _load(self, *, node_factory: Optional[_NodeFactory] = None) -> list:
         """Load keyed history and all unfinished/unreconciled device work."""
         self._check_open()
         try:
-            return self._read_runs()
+            return self._read_runs(node_factory=node_factory)
         except (sqlite3.Error, ValueError) as exc:
             raise JournalError("cannot load journal") from exc
 
-    def _read_runs(self, run_id: Optional[str] = None) -> list:
+    def _read_runs(
+        self, run_id: Optional[str] = None, *, node_factory: Optional[_NodeFactory] = None
+    ) -> list:
         """Read headers and nodes in insertion order with two indexed queries."""
         if run_id is None:
             # Keep orphaned leases visible even if there are no run headers.
@@ -509,6 +512,10 @@ class SQLiteJournal:
             node["claims"] = _read_json(node["claims"])
             node["checkpoint"] = _read_json(node["checkpoint"])
             node["lease_active"] = bool(node["lease_active"])
+            # Recovery consumes each decoded row immediately. Public reads
+            # still return independent dictionaries with all audit fields.
+            if node_factory is not None:
+                node = node_factory(record, node)
             record["nodes"].append(node)
         for run_id, record in records.items():
             if len(record["nodes"]) != record["node_count"]:
@@ -517,50 +524,32 @@ class SQLiteJournal:
                 )
         return list(records.values())
 
-    def _recover(self, records: Iterable[dict]) -> None:
+    def _recover(
+        self, interrupted: Sequence[tuple[str, RunStatus, Sequence[NodeResult]]]
+    ) -> None:
         """Commit interrupted runs after the engine validates all leases."""
-        interrupted = [record for record in records if record["finished_at"] is None]
         if not interrupted:
             return
         with self._transaction() as db:
-            for record in interrupted:
-                statuses = set()
-                for node in record["nodes"]:
-                    status = NodeStatus(node["status"])
-                    if status.terminal:
-                        statuses.add(status)
-                        continue
-                    status = (
-                        NodeStatus.UNKNOWN
-                        if node["lease_active"]
-                        else (NodeStatus.CANCELLED)
-                    )
-                    statuses.add(status)
-                    node.update(
-                        status=status.value,
-                        error="process interrupted; device result requires reconciliation"
-                        if node["lease_active"]
-                        else "process interrupted before dispatch",
-                        finished_at=time.time(),
-                    )
-                    db.execute(
+            for run_id, status, updates in interrupted:
+                if updates:
+                    cursor = db.executemany(
                         "UPDATE nodes SET status=?, error=?, finished_at=? "
                         "WHERE run_id=? AND node_id=?",
                         (
-                            node["status"],
-                            node["error"],
-                            node["finished_at"],
-                            record["run_id"],
-                            node["node_id"],
+                            (n.status.value, n.error, n.finished_at, run_id, n.node_id)
+                            for n in updates
                         ),
                     )
-                record["status"] = _run_status(statuses).value
-                record["finished_at"] = time.time()
-                db.execute(
+                    if cursor.rowcount != len(updates):
+                        raise JournalError("missing durable operation during recovery")
+                cursor = db.execute(
                     "UPDATE runs SET status=?, finished_at=? WHERE run_id=?",
-                    (record["status"], record["finished_at"], record["run_id"]),
+                    (status.value, time.time(), run_id),
                 )
-                self._event(db, record["run_id"], None, "recovered", record["status"])
+                if cursor.rowcount != 1:
+                    raise JournalError("missing durable run during recovery")
+                self._event(db, run_id, None, "recovered", status.value)
 
     def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
         """Read a defensive JSON-compatible record without contacting devices."""

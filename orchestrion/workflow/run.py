@@ -95,24 +95,7 @@ class WorkflowRun:
         run._unfinished = 0
         run._unrecorded = 0
         run._policy = FailurePolicy.FAIL_FAST
-        # Drop raw node dictionaries as we materialize results, including for
-        # a single wide run whose rows dominate the entire recovery set.
-        nodes = deque(record.pop("nodes"))
-        run._results = {}
-        while nodes:
-            node = nodes.popleft()
-            run._results[node["node_id"]] = NodeResult(
-                node_id=node["node_id"],
-                action=node["action"],
-                status=NodeStatus(node["status"]),
-                output=node["output"],
-                error=node["error"],
-                started_at=node["started_at"],
-                finished_at=node["finished_at"],
-                feedback_dropped=node["feedback_dropped"],
-                checkpoint=node["checkpoint"],
-                action_version=node["action_version"],
-            )
+        run._results = {node.node_id: node for node in record.pop("nodes")}
         run._contexts = {}
         run._events = deque(maxlen=engine._max_events)
         run._cancelled = run._failed_fast = False

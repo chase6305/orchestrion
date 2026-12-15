@@ -629,6 +629,37 @@ def test_recovery_refuses_missing_or_insufficient_resource_configuration(tmp_pat
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("table", ["nodes", "runs"])
+def test_recovery_rolls_back_if_a_required_update_is_ignored(tmp_path, table):
+    path = tmp_path / "cell.db"
+    crash_device_process(path)
+
+    async def restart():
+        with SQLiteJournal(path) as journal:
+            before = journal._load()
+            condition = "WHEN OLD.node_id='after'" if table == "nodes" else ""
+            journal._db.execute(
+                f"CREATE TEMP TRIGGER ignore_update BEFORE UPDATE ON {table} "
+                f"{condition} BEGIN SELECT RAISE(IGNORE); END"
+            )
+            engine = WorkflowEngine([], [Resource("arm")], journal=journal)
+            with pytest.raises(JournalError, match="during recovery"):
+                await engine.__aenter__()
+            assert engine.resource_snapshot()["recovery_pending"]
+            assert not engine._leases
+            assert journal._load() == before
+
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([], [Resource("arm")], journal=journal) as engine:
+                run = engine.get_run_by_key("interrupted-cycle")
+                result = await run.wait(1)
+                assert result.nodes["move"].status is NodeStatus.UNKNOWN
+                assert result.nodes["after"].status is NodeStatus.CANCELLED
+                assert engine.resource_snapshot()["resources"]["arm"]["used"] == 1
+
+    asyncio.run(restart())
+
+
 @pytest.mark.parametrize("claims", [(), (ResourceClaim("arm"),)])
 def test_unknown_unkeyed_operation_is_restored_and_cannot_be_pruned(tmp_path, claims):
     path = tmp_path / "cell.db"
@@ -1513,6 +1544,7 @@ def test_fault_mid_graph_stop_rolls_back_entire_durable_transition(tmp_path, sto
     [
         ("UPDATE nodes SET status='running', lease_active=0", "missing its lease"),
         ("UPDATE nodes SET lease_active=0", "no reconciliation evidence"),
+        ("UPDATE nodes SET claims='[]'", "invalid resource claims"),
         (
             "UPDATE nodes SET lease_active=0, reconciled_at=1, "
             "reconciliation_evidence=char(9,8194,13)",
