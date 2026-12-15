@@ -6,6 +6,7 @@ import uuid
 from collections import defaultdict, deque
 from dataclasses import replace
 from itertools import islice
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
 from .actions import ActionContext
@@ -29,6 +30,9 @@ from .ready_queue import ReadyEntry
 
 if TYPE_CHECKING:
     from .engine import WorkflowEngine
+
+# Restored runs have no executable graph. All scheduling maps stay read-only.
+_EMPTY_MAP = MappingProxyType({})
 
 
 class WorkflowRun:
@@ -90,15 +94,13 @@ class WorkflowRun:
         run._idempotency_key = record["idempotency_key"]
         run._deadline = run._deadline_timer = None
         run._deadline_expired = False
-        run._by_id = {}
-        run._remaining_dependencies = {}
-        run._successors = {}
-        run._ready_entries = {}
+        run._by_id = run._remaining_dependencies = _EMPTY_MAP
+        run._successors = run._ready_entries = _EMPTY_MAP
         run._unfinished = 0
         run._unrecorded = 0
         run._policy = FailurePolicy.FAIL_FAST
         run._results = {node.node_id: node for node in record.pop("nodes")}
-        run._contexts = {}
+        run._contexts = _EMPTY_MAP
         # All recovered events describe the same snapshot. Keep its timestamp
         # and sequence range until a reader asks for the retained tail.
         run._events = None
@@ -106,8 +108,8 @@ class WorkflowRun:
         run._sequence = len(run._results)
         run._cancelled = run._failed_fast = False
         run._status = RunStatus(record["status"])
-        run._done = engine._loop.create_future()
-        run._done.set_result(None)
+        # A terminal snapshot never needs a waiter or an event-loop callback.
+        run._done = None
         return run
 
     @property
@@ -127,7 +129,7 @@ class WorkflowRun:
 
     @property
     def done(self) -> bool:
-        return self._done.done()
+        return self._done is None or self._done.done()
 
     def snapshot(self) -> RunResult:
         """Return a defensive snapshot; terminal UNKNOWN is not a stop confirmation."""

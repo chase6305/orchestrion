@@ -524,16 +524,26 @@ class SQLiteJournal:
             return []
         # Sort only integer row IDs, not potentially large output/checkpoint
         # payloads. Node IDs need not be in lexical order within a workflow.
-        for row in self._db.execute(
+        rows = self._db.execute(
             "SELECT * FROM nodes WHERE rowid IN ("
             f"SELECT rowid FROM nodes WHERE {predicate}) ORDER BY rowid",
             params,
-        ):
-            node = dict(zip(row.keys(), row))
+        )
+        columns = tuple(column[0] for column in rows.description)
+        # Repeated immutable capability names can outlive this read in many
+        # retained handles. Keep the lookup table local to this batch.
+        labels = {}
+        for row in rows:
+            node = dict(zip(columns, row))
             record = records.get(node["run_id"])
             if record is None:
                 raise JournalError("durable operation is missing its run")
             node["run_id"] = record["run_id"]
+            action = node["action"]
+            node["action"] = labels.setdefault(action, action)
+            version = node["action_version"]
+            if version is not None:
+                node["action_version"] = labels.setdefault(version, version)
             node["output"] = _read_json(node["output"])
             node["claims"] = _read_json(node["claims"])
             node["checkpoint"] = _read_json(node["checkpoint"])
