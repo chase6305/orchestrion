@@ -528,11 +528,13 @@ class WorkflowEngine:
         ]
         if keep_last:
             del removed[-keep_last:]
-        if removed:
-            self._record_journal("_prune_keys", removed, strict=True)
-        for key in removed:
-            del self._submissions[key]
-        return len(removed)
+        if not removed:
+            return 0
+        self._record_journal("_prune_keys", removed, strict=True)
+        # Releasing a handle can invoke cleanup that prunes or reuses another
+        # key in this batch. Detach every entry before releasing any handle.
+        retired = [self._submissions.pop(key) for key in removed]
+        return len(retired)
 
     def scheduler_snapshot(self) -> Dict[str, Any]:
         """Read JSON-compatible counts, resource owners/queues and key retention.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Detach pruned submission keys together so handle cleanup can safely reuse a
+  key from the same batch, including after a durable commit.
 - Capture the current action of a workflow node subclass before checking its
   schema, version and claims. Avoid copying bounded input trees twice while
   preserving isolation from validators.

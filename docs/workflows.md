@@ -212,7 +212,9 @@ available for resubmission.
 
 `max_idempotency_keys` defaults to 1024. Explicitly use
 `engine.prune_idempotency_keys(keep_last=...)` to forget settled keys. Active and
-unreconciled runs are preserved. Pruned keys can execute again.
+unreconciled runs are preserved. Pruned keys can execute again. The engine
+detaches the entire batch before releasing the old handles, so a cleanup
+callback can reuse a removed key without losing the new submission.
 
 For an unkeyed run, the engine keeps outstanding claims until confirmation.
 Once the complete result is durable, dropping the handle lets Python reclaim

@@ -22,6 +22,53 @@ from orchestrion.workflow import (
 )
 
 
+@pytest.mark.parametrize("durable", [False, True])
+def test_pruned_handle_cleanup_can_reuse_another_key_in_the_batch(tmp_path, durable):
+    async def scenario():
+        calls, removed, replacements, errors = [], [], [], []
+
+        async def record(context, inputs):
+            calls.append(context.operation_id)
+
+        def on_release(_):
+            try:
+                removed.append(engine.prune_idempotency_keys(0))
+                replacements.append(engine.submit(graph, idempotency_key="b"))
+            except Exception as exc:
+                errors.append(exc)
+
+        graph = Workflow((Node("write", "record"),))
+        path = tmp_path / "cell.db"
+        actions = [Action("record", record)]
+        with SQLiteJournal(path) if durable else nullcontext() as journal:
+            async with WorkflowEngine(actions, journal=journal) as engine:
+                for key in ("a", "b", "c"):
+                    run = engine.submit(graph, idempotency_key=key)
+                    if key == "a":
+                        first = weakref.ref(run, on_release)
+                    await run.wait(1)
+                # Release worker references before dropping the retained keys.
+                await asyncio.sleep(0)
+                assert engine.prune_idempotency_keys(1) == 2
+                gc.collect()
+                assert first() is None
+                assert not errors
+                assert removed == [1]
+                (replacement,) = replacements
+                assert engine.submit(graph, idempotency_key="b") is replacement
+                assert (await replacement.wait(1)).status is RunStatus.SUCCEEDED
+                assert len(calls) == len(set(calls)) == 4
+        if durable:
+            with SQLiteJournal(path) as journal:
+                async with WorkflowEngine(actions, journal=journal) as engine:
+                    replay = engine.submit(graph, idempotency_key="b")
+                    assert replay.run_id == replacement.run_id
+                    assert replay.done
+                    assert len(calls) == 4
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("mode", ["durable", "keyed", "memory", "write_failed"])
 def test_pending_confirmations_keep_leases_after_a_durable_handle_is_dropped(
     tmp_path, mode
