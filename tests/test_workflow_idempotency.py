@@ -31,6 +31,48 @@ async def echo(context, inputs):
     return inputs
 
 
+def test_one_workflow_snapshot_controls_limits_replay_and_failure_policy():
+    fields = {}
+
+    class ConfiguredWorkflow(Workflow):
+        def __getattribute__(self, name):
+            if name in fields:
+                return fields.pop(name)
+            return super().__getattribute__(name)
+
+    async def scenario():
+        calls = []
+
+        async def record(context, inputs):
+            calls.append(context.node_id)
+            if context.node_id == "first":
+                raise ValueError("rejected")
+
+        nodes = (Node("first", "record"), Node("next", "record"))
+        plan = ConfiguredWorkflow(
+            nodes + (Node("extra", "record"),), FailurePolicy.CONTINUE_INDEPENDENT
+        )
+        expected = Workflow(nodes, timeout=5)
+
+        def current():
+            fields.update(nodes=nodes, failure_policy=FailurePolicy.FAIL_FAST, timeout=5)
+            return plan
+
+        async with WorkflowEngine(
+            [Action("record", record)], max_nodes_per_run=2, max_concurrency=1
+        ) as engine:
+            assert engine.validate(current()) == engine.validate(expected)
+            run = engine.submit(current(), idempotency_key="cycle")
+            assert engine.submit(expected, idempotency_key="cycle") is run
+            assert run._deadline is not None
+            assert (await run.wait(1)).status == RunStatus.FAILED
+            assert calls == ["first"]
+            with pytest.raises(ValueError, match="max_nodes_per_run"):
+                engine.submit(plan)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.skipif(
     not hasattr(asyncio, "eager_task_factory"), reason="requires eager task support"
 )

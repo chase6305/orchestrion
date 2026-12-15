@@ -10,6 +10,7 @@ from collections import OrderedDict, deque
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
+from itertools import islice
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from orchestrion.schema import CommandValidationError
@@ -434,9 +435,21 @@ class WorkflowEngine:
                     _check_journal_text(item.action_version, "action version")
         return compiled
 
+    def _prepare(
+        self, workflow: Workflow
+    ) -> Tuple[Workflow, Tuple[CompiledNode, ...]]:
+        """Read subclass fields once for validation, identity and scheduling."""
+        if type(workflow) is not Workflow and isinstance(workflow, Workflow):
+            # A computed node sequence can grow between the count and iteration.
+            # Capture at most one extra node so compilation can report overflow.
+            limit = min(self._max_nodes + 1, sys.maxsize)
+            nodes = tuple(islice(workflow.nodes, limit))
+            workflow = Workflow(nodes, workflow.failure_policy, workflow.timeout)
+        return workflow, self._compile(workflow)
+
     def validate(self, workflow: Workflow) -> Dict[str, Any]:
         """Compile a proposal without starting actions; return its normalized graph."""
-        compiled = self._compile(workflow)
+        workflow, compiled = self._prepare(workflow)
         return {
             "failure_policy": workflow.failure_policy.value,
             "timeout": workflow.timeout,
@@ -474,7 +487,16 @@ class WorkflowEngine:
                 _check_journal_text(idempotency_key, "idempotency_key")
         else:
             self._check_admission()
-        compiled = self._compile(workflow)
+        workflow, compiled = self._prepare(workflow)
+        return self._admit(workflow, compiled, idempotency_key)
+
+    def _admit(
+        self,
+        workflow: Workflow,
+        compiled: Tuple[CompiledNode, ...],
+        idempotency_key: Optional[str] = None,
+    ) -> WorkflowRun:
+        """Start an already checked plan on this engine's loop."""
         fingerprint = (
             submission_fingerprint(workflow, compiled)
             if idempotency_key is not None

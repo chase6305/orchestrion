@@ -8,6 +8,7 @@ from contextlib import nullcontext
 
 import pytest
 
+from orchestrion import RequestSchema
 from orchestrion.workflow import (
     Action,
     ActionContext,
@@ -596,6 +597,80 @@ def test_blocking_sdk_in_scope_uses_thread_cancellation_and_stable_operation_ids
                 finally:
                     release.set()
                 assert (await run.wait(1)).status == RunStatus.CANCELLED
+
+    asyncio.run(scenario())
+
+
+def test_scope_runs_exactly_the_steps_used_for_the_version():
+    class WithProbe(Workflow):
+        def __post_init__(self):
+            super().__post_init__()
+            probe = Node(f"probe-{len(self.nodes)}", "record")
+            object.__setattr__(self, "nodes", self.nodes + (probe,))
+
+    async def scenario():
+        calls = []
+
+        async def record(context, inputs):
+            calls.append(context.node_id)
+
+        plan = WithProbe((Node("main", "record"),))
+        actions = [Action("record", record)]
+        scope = workflow_action("scope", plan, actions)
+        baseline = workflow_action("scope", Workflow(plan.nodes), actions)
+        assert scope.version == baseline.version
+        async with WorkflowEngine([scope]) as engine:
+            run = engine.submit(Workflow((Node("s", "scope"),)))
+            assert (await run.wait(1)).status == RunStatus.SUCCEEDED
+            assert calls == ["main", "probe-1"]
+
+    asyncio.run(scenario())
+
+
+def test_scope_reuses_template_bindings_but_validates_each_bound_input():
+    source = "a"
+    validations = []
+
+    class Route(RequestSchema):
+        def validate_template(self, content, *, is_deferred):
+            content["item"] = OutputRef(source)
+            super().validate_template(content, is_deferred=is_deferred)
+
+        def validate(self, content):
+            validations.append(content["item"])
+            return super().validate(content)
+
+    async def read(context, inputs):
+        return context.node_id
+
+    async def consume(context, inputs):
+        inputs["seen"].append(inputs["item"])
+        return inputs["seen"]
+
+    scope = workflow_action(
+        "scope",
+        Workflow(
+            (
+                Node("a", "read"),
+                Node("b", "read"),
+                Node("use", "consume", {"item": OutputRef("b"), "seen": []}),
+            )
+        ),
+        [
+            Action("read", read),
+            Action("consume", consume, input_schema=Route({}, allow_extra=True)),
+        ],
+    )
+    source = "b"
+
+    async def scenario():
+        async with WorkflowEngine([scope]) as engine:
+            run = engine.submit(Workflow((Node("x", "scope"), Node("y", "scope"))))
+            result = await run.wait(1)
+            assert result.status == RunStatus.SUCCEEDED
+            assert validations == ["a", "a"]
+            for node in result.nodes.values():
+                assert node.output["nodes"]["use"]["output"] == ["a"]
 
     asyncio.run(scenario())
 

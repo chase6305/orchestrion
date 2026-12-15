@@ -84,6 +84,10 @@ versions and mandatory claims, including fields supplied by subclasses.
 The handler itself can still use a live SDK connection. Update the action
 version when a binding change affects what the device will do.
 
+`validate()` and `submit()` each read a workflow's nodes, failure policy
+and timeout once. For a `Workflow` subclass, the captured values govern
+the node limit, replay key, deadline and failure handling for that call.
+
 If a `Node` subclass derives its action or dependencies from mutable inputs in
 `__post_init__`, compilation refreshes those fields before selecting the action's
 schema, version and resource claims. The engine uses a plain `Node` snapshot
@@ -410,6 +414,12 @@ be retried idempotently.
 one action. It reserves each listed resource's full capacity before any inner
 step and keeps continuous ownership. Inner steps follow their own dependencies
 and capacity constraints; an unknown step quarantines the whole scope.
+
+The scope compiles its plan once, when `workflow_action()` computes the
+action version. It reuses those steps and template bindings on every call.
+Each invocation still has its own scheduler, inputs and results. The engine
+validates bound inputs before each step. To change a fixed plan or rerun
+custom template hooks, build a new scope.
 
 Cancellation reaches nested scopes synchronously through loop-local callbacks;
 it does not depend on starting a forwarding task. Deep nesting uses an iterative

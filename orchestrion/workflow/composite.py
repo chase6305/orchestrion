@@ -11,7 +11,7 @@ from orchestrion.utils.errors import exception_description
 from orchestrion.utils.logger import log_error
 
 from .actions import Action, ActionContext
-from .compiler import compile_workflow, submission_fingerprint
+from .compiler import submission_fingerprint
 from .engine import WorkflowEngine
 from .model import (
     ActionCancelled,
@@ -184,20 +184,16 @@ class _WorkflowAction:
         # Reuse registration validation and defensive schema snapshots, without
         # creating an event loop, device connections, or any worker tasks.
         registry = WorkflowEngine(actions, resources, **options)
-        compiled = compile_workflow(
-            workflow,
-            registry._actions,
-            registry._resources,
-            registry._max_nodes,
-            registry._max_input_bytes,
-        )
-        snapshot = replace(workflow, nodes=tuple(item.node for item in compiled))
-        self._workflow = snapshot
+        workflow, compiled = registry._prepare(workflow)
+        # Keep exactly the captured templates used for the version. Rebuilding
+        # a subclass or rerunning a template hook can select different work.
+        self._workflow = replace(workflow, nodes=tuple(item.node for item in compiled))
+        self._compiled = compiled
         self._actions = tuple(registry._actions.values())
         self.resources = tuple(registry._resources.values())
         self._options = options
         definition = {
-            "workflow": submission_fingerprint(snapshot, compiled),
+            "workflow": submission_fingerprint(self._workflow, compiled),
             "options": options,
         }
         self.version = (
@@ -252,7 +248,8 @@ class _WorkflowAction:
             try:
                 if context.cancel_requested:
                     return ActionOutcome.cancelled(context.cancel_reason)
-                run = engine.submit(self._workflow)
+                engine._check_loop()
+                run = engine._admit(self._workflow, self._compiled)
                 cancel_inner = run.cancel
                 context._add_cancel_callback(cancel_inner)
                 try:
