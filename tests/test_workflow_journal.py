@@ -1254,7 +1254,12 @@ def test_recovery_checks_aggregate_leases_before_reducing_capacity(tmp_path):
     asyncio.run(valid_startup())
 
 
-def test_hard_exit_during_schema_creation_can_initialize_cleanly_on_restart(tmp_path):
+@pytest.mark.parametrize(
+    "stage", ["CREATE TABLE nodes", "CREATE INDEX IF NOT EXISTS recovery_nodes"]
+)
+def test_hard_exit_during_schema_creation_can_initialize_cleanly_on_restart(
+    tmp_path, stage
+):
     path = tmp_path / "cell.db"
     result = subprocess.run(
         [
@@ -1266,7 +1271,7 @@ from orchestrion.workflow import SQLiteJournal
 original = sqlite3.connect
 class Interrupted(sqlite3.Connection):
     def execute(self, statement, *args, **kwargs):
-        if statement.startswith("CREATE TABLE nodes"):
+        if statement.startswith(sys.argv[2]):
             os._exit(73)
         return super().execute(statement, *args, **kwargs)
 def connect(*args, **kwargs):
@@ -1275,12 +1280,17 @@ sqlite3.connect = connect
 SQLiteJournal(sys.argv[1])
 """,
             str(path),
+            stage,
         ],
         capture_output=True,
         text=True,
         timeout=10,
     )
     assert result.returncode == 73, result.stderr
+    with sqlite3.connect(path) as reader:
+        assert reader.execute("SELECT name FROM sqlite_master").fetchall() == []
+        assert reader.execute("PRAGMA user_version").fetchone()[0] == 0
+    reader.close()
     with SQLiteJournal(path) as journal:
         assert journal.get_run("missing") is None
         assert journal._load() == []

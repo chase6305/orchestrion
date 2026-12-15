@@ -225,8 +225,20 @@ class SQLiteJournal:
                 "node_id TEXT, kind TEXT NOT NULL, timestamp REAL NOT NULL, detail TEXT)"
             )
             db.execute("CREATE INDEX events_run ON events(run_id, sequence)")
+            self._create_recovery_indexes(db)
             db.execute("PRAGMA application_id={}".format(_APPLICATION_ID))
             db.execute("PRAGMA user_version={}".format(_VERSION))
+
+    @staticmethod
+    def _create_recovery_indexes(db) -> None:
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS recovery_runs ON runs(run_id) "
+            f"WHERE {_TRACKED_RUN}"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS recovery_nodes ON nodes(run_id) "
+            f"WHERE {_TRACKED_NODE}"
+        )
 
     def _ensure_recovery_indexes(self) -> None:
         """Upgrade v1 journals once, after verifying ownership and mode."""
@@ -237,14 +249,7 @@ class SQLiteJournal:
         if count == 2:
             return
         with self._transaction() as db:
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS recovery_runs ON runs(run_id) "
-                f"WHERE {_TRACKED_RUN}"
-            )
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS recovery_nodes ON nodes(run_id) "
-                f"WHERE {_TRACKED_NODE}"
-            )
+            self._create_recovery_indexes(db)
 
     @property
     def closed(self) -> bool:
