@@ -183,6 +183,7 @@ class WorkflowEngine:
         self._journal = journal
         self._dispatch_barrier = None if journal is None else DispatchBarrier(self)
         self._pending_results: Optional[Tuple[str, List[NodeResult]]] = None
+        self._deferred_stops = deque()
         self._journal_error: Optional[str] = None
         self._journal_loaded = False
         if journal is not None:
@@ -217,6 +218,10 @@ class WorkflowEngine:
     def _record_journal(self, method: str, *args, strict: bool = False) -> None:
         if self._journal is None:
             return
+        if strict:
+            # Reject a reentrant caller before flushing or recording a failure
+            # against the healthy write already in progress.
+            self._journal._check_idle()
         if self._pending_results is not None:
             self._flush_results()
         self._write_journal(method, *args, strict=strict)
@@ -350,8 +355,10 @@ class WorkflowEngine:
             raise RuntimeError("WorkflowEngine is closed")
         # A SQLite callback can reenter submit() on the owning loop before
         # recovery has published previous keys and reserved their resources.
-        if self._journal is not None and not self._journal_loaded:
-            raise RuntimeError("journal recovery is in progress")
+        if self._journal is not None:
+            if not self._journal_loaded:
+                raise RuntimeError("journal recovery is in progress")
+            self._journal._check_idle()
 
     def _check_admission(
         self, key: Optional[str] = None, fingerprint: Optional[str] = None
@@ -736,7 +743,12 @@ class WorkflowEngine:
         for node_id in run._results:
             self._stop_node(run, node_id, reason, settlements=settlements)
         if settlements:
-            self._record_settlements(run, settlements)
+            if self._journal._writing:
+                # A callback can cancel during dispatch or checkpoint commit.
+                # Stop immediately, but record unstarted nodes after the write.
+                self._deferred_stops.append((run, settlements))
+            else:
+                self._record_settlements(run, settlements)
         if not self._closed:
             self._wake_waiters(wake_queues)
         self._wake.set()
@@ -898,6 +910,11 @@ class WorkflowEngine:
             self._pending_results = None
             self._write_journal("_settle_many", run_id, results, None)
 
+    def _flush_deferred_stops(self) -> None:
+        while self._deferred_stops:
+            run, results = self._deferred_stops.popleft()
+            self._record_settlements(run, results)
+
     def _record_settlements(self, run: WorkflowRun, results: List[NodeResult]) -> None:
         # Successor admission can reenter cancellation while a predecessor's
         # settlement is still being assembled. Count records handed to the
@@ -935,6 +952,9 @@ class WorkflowEngine:
         return _run_status({result.status for result in run._results.values()})
 
     def _finish_run(self, run: WorkflowRun) -> None:
+        # A failed scheduler may retire a run without another scheduler turn.
+        if self._deferred_stops:
+            self._flush_deferred_stops()
         # Retiring SDK inputs can reenter admission and finish other graphs.
         outcome = self._finished_runs.pop(run.run_id, None)
         if run._deadline_timer is not None:
@@ -1002,6 +1022,8 @@ class WorkflowEngine:
         """Advance a bounded turn; report whether ready work needs another turn."""
         if self._pending_results is not None:
             self._flush_results()
+        if self._deferred_stops:
+            self._flush_deferred_stops()
         self._finish_completed_runs()
 
         if self._journal_error is not None:

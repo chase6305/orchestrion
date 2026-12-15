@@ -287,6 +287,12 @@ reject startup. A callback that calls `submit()` during recovery gets
 normal submissions observe all recovered keys and claims. If recovery is
 cancelled, close the journal and open a new engine and journal to retry.
 
+During a synchronous journal write, callbacks that submit work, read the
+journal or start a second write get `JournalInUse`. Schedule those calls
+on the next loop turn. A callback can still call `run.cancel()`. It stops
+queued work immediately and records the cancelled nodes after the current
+write, before `wait()` completes.
+
 A journal write failure closes admission, blocks adapter entry
 even for peers whose dispatch intents just committed, and requests cooperative
 stop for active adapters. Inspect `journal_error` in the scheduler snapshot.

@@ -148,7 +148,7 @@ class JournalError(RuntimeError):
 
 
 class JournalInUse(JournalError):
-    """Another journal owner already holds this database's lifetime lock."""
+    """The journal has another owner or a conflicting operation in progress."""
 
 
 def _check_journal_text(value: str, label: str) -> None:
@@ -273,6 +273,7 @@ class SQLiteJournal:
         self._pid = os.getpid()
         self._owner = None
         self._bound = False
+        self._writing = False
         self._db = None
         self._lock = None
         connection_options = {"timeout": 0, "isolation_level": None}
@@ -397,17 +398,29 @@ class SQLiteJournal:
             raise JournalError("journal is closed")
         if os.getpid() != self._pid:
             raise JournalInUse("an inherited journal cannot be used after fork")
+        self._check_idle()
+
+    def _check_idle(self) -> None:
+        if self._writing:
+            raise JournalInUse("journal write is in progress")
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         self._check_open()
         committed = False
+        # Reject reentry before the connection context. A nested BEGIN failure
+        # would otherwise roll back the outer dispatch and let later statements
+        # autocommit. Include callbacks from BEGIN itself and from COMMIT.
+        self._writing = True
         try:
             with self._db:
                 # Connection context managers alone do not begin a transaction
                 # for DDL. Schema creation and header versions must be atomic too.
                 self._db.execute("BEGIN IMMEDIATE")
                 yield self._db
+                # Connection.__exit__ silently succeeds after an early rollback.
+                if not self._db.in_transaction:
+                    raise JournalError("journal transaction ended before commit")
             committed = True
         except (sqlite3.Error, OSError) as exc:
             raise JournalError("journal transaction failed: " + str(exc)) from exc
@@ -415,6 +428,7 @@ class SQLiteJournal:
             if not committed:
                 # A batch may have advanced multiple counts before rollback.
                 self._event_counts.clear()
+            self._writing = False
 
     def _bind(self, engine) -> None:
         self._check_open()
@@ -845,6 +859,7 @@ class SQLiteJournal:
         """Release ownership after the engine has closed and all workers drained."""
         if self.closed:
             return
+        self._check_idle()
         owner = None if self._owner is None else self._owner()
         if owner is not None and (not owner._closed or owner._runs or owner._workers):
             raise JournalInUse("close and drain the engine before closing its journal")

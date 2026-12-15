@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Protect SQLite commits from reentrant journal operations. Reject a lost
+  dispatch transaction before adapter entry and record callback cancellations
+  after the outer write.
 - Keep admission closed during SQLite recovery, including reentrant callbacks
   and eager scheduling. Release journal ownership on context exit after a
   cancelled recovery.
