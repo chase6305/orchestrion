@@ -2,7 +2,6 @@
 
 import time
 from collections import deque
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 from .compiler import check_claims
@@ -16,18 +15,10 @@ from .model import (
     _operation_id,
     _run_status,
 )
-from .run import WorkflowRun
+from .run import WorkflowRun, _PendingConfirmations
 
 if TYPE_CHECKING:
     from .engine import WorkflowEngine
-
-
-@dataclass
-class _RecoveredLeases:
-    """An unkeyed run has no replay handle or in-memory readers after restart."""
-
-    run_id: str
-    _unreconciled: int
 
 
 def _restore_node(record: dict, node: dict) -> Optional[NodeResult]:
@@ -119,17 +110,21 @@ def restore_journal(engine: "WorkflowEngine") -> None:
     while records:
         record = records.popleft()
         operations = record.get("leases", ())
-        if record["idempotency_key"] is None:
-            if not operations:
-                continue
-            run = _RecoveredLeases(record["run_id"], len(operations))
-        else:
+        run = None
+        if record["idempotency_key"] is not None:
             run = WorkflowRun._restore(engine, record)
             submissions[run.idempotency_key] = (record["fingerprint"], run)
+        if not operations:
+            continue
+        owner = (
+            _PendingConfirmations(record["run_id"], len(operations))
+            if run is None
+            else run._hold_operations(len(operations))
+        )
         for node_id, claims in operations:
-            operation_id = _operation_id(run.run_id, node_id)
+            operation_id = _operation_id(owner.run_id, node_id)
             leases[operation_id] = claims
-            quarantined[operation_id] = (run, node_id)
+            quarantined[operation_id] = (owner, node_id)
     # Publish the fully reconstructed ownership map as one event-loop turn.
     engine._submissions.update(submissions)
     engine._leases.update(leases)

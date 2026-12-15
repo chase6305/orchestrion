@@ -3,18 +3,79 @@
 import asyncio
 import gc
 import weakref
+from contextlib import nullcontext
 
 import pytest
 
 from orchestrion.workflow import (
     Action,
+    ActionOutcome,
+    FailurePolicy,
+    JournalError,
     Node,
     Resource,
     ResourceClaim,
     RunStatus,
+    SQLiteJournal,
     Workflow,
     WorkflowEngine,
 )
+
+
+@pytest.mark.parametrize("mode", ["durable", "keyed", "memory", "write_failed"])
+def test_pending_confirmations_keep_leases_after_a_durable_handle_is_dropped(
+    tmp_path, mode
+):
+    async def lost(context, inputs):
+        context.checkpoint({"ticket": context.operation_id})
+        return ActionOutcome.unknown("lost contact")
+
+    async def scenario():
+        storage = nullcontext() if mode == "memory" else SQLiteJournal(tmp_path / "db")
+        with storage as journal:
+            async with WorkflowEngine(
+                [Action("lost", lost, (ResourceClaim("arm"),))],
+                [Resource("arm", 2)],
+                journal=journal,
+            ) as engine:
+                if mode == "write_failed":
+                    journal._db.execute(
+                        "CREATE TEMP TRIGGER reject_result BEFORE INSERT ON events "
+                        "WHEN NEW.kind='settled' BEGIN SELECT RAISE(ABORT, 'lost'); END"
+                    )
+                graph = Workflow(
+                    (Node("a", "lost"), Node("b", "lost")),
+                    failure_policy=FailurePolicy.CONTINUE_INDEPENDENT,
+                )
+                key = "keep" if mode == "keyed" else None
+                run = engine.submit(graph, idempotency_key=key)
+                assert (await run.wait(2)).status is RunStatus.NEEDS_ATTENTION
+                if mode != "write_failed":
+                    engine.confirm_quiescent(run.operation_id("b"), evidence="idle")
+                    assert run.events()[-1].kind == "reconciled"
+                rid, operation = run.run_id, run.operation_id("a")
+                reference = weakref.ref(run)
+                del run
+                await asyncio.sleep(0)
+                gc.collect()
+                assert (reference() is None) == (mode == "durable")
+                assert engine.resource_snapshot()["resources"]["arm"]["used"] == 1
+                if mode == "write_failed":
+                    with pytest.raises(JournalError):
+                        engine.confirm_quiescent(operation, evidence="idle")
+                    assert operation in engine.resource_snapshot()["quarantined"]
+                    return
+                if journal is not None:
+                    node = journal.get_run(rid)["nodes"][0]
+                    assert node["checkpoint"] == {"ticket": operation}
+                    assert journal.prune_completed_runs(0) == 0
+                engine.confirm_quiescent(operation, evidence="idle")
+                assert not engine.resource_snapshot()["quarantined"]
+                if journal is not None:
+                    assert journal.events(rid)[-1]["node_id"] == "a"
+                    assert not journal._event_counts
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("fails", [False, True])

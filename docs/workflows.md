@@ -201,9 +201,15 @@ claims in accounting; a startup error cannot make an active operation's key
 available for resubmission.
 
 `max_idempotency_keys` defaults to 1024. Explicitly use
-`engine.prune_idempotency_keys(keep_last=...)` to forget settled keys; active and
-unreconciled runs are preserved. Pruned keys can execute again. Unkeyed completed
-runs are not retained unless they contain unknown operations.
+`engine.prune_idempotency_keys(keep_last=...)` to forget settled keys. Active and
+unreconciled runs are preserved. Pruned keys can execute again.
+
+For an unkeyed run, the engine keeps outstanding claims until confirmation.
+Once the complete result is durable, dropping the handle lets Python reclaim
+the payloads even while claims remain. Keep the handle for in-memory events,
+including later confirmations, or use `journal.get_run(run_id)` for the stored
+results. Without a journal or after a failed write, the engine retains the
+unresolved run until its last operation is confirmed.
 
 Set `Action(..., version="driver-v2")` when capability semantics change. Versions
 participate in submission identity; handler implementations are not hashed.

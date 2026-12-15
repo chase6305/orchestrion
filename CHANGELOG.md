@@ -9,7 +9,8 @@
   on restart.
 - Recover interrupted nodes together by run and prior state, with one completion
   timestamp per group. Keep only outstanding lease information in memory for
-  restored unkeyed runs. All results remain available in the journal.
+  restored unkeyed runs. Allow completed unkeyed handles to be collected once
+  their results are durable, while preserving unresolved claims.
 - Add opt-in SQLite `result_batch_size` for concurrent successes in one run.
   The default remains one. Larger batches can leave more operations requiring
   reconciliation if the process exits before commit.

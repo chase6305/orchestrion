@@ -3,11 +3,12 @@
 import asyncio
 import time
 import uuid
+import weakref
 from collections import defaultdict, deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import islice
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from .actions import ActionContext
 from .compiler import CompiledNode
@@ -32,6 +33,25 @@ if TYPE_CHECKING:
 
 # Restored runs have no executable graph. All scheduling maps stay read-only.
 _EMPTY_MAP = MappingProxyType({})
+
+
+@dataclass
+class _PendingConfirmations:
+    """Keep lease accounting independent of a completed run's payloads."""
+
+    run_id: str
+    remaining: int
+    _handle: Optional[Union["WorkflowRun", weakref.ReferenceType]] = None
+
+    def handle(self) -> Optional["WorkflowRun"]:
+        if isinstance(self._handle, weakref.ReferenceType):
+            return self._handle()
+        return self._handle
+
+    def release_results(self) -> None:
+        """Continue notifying a caller that still holds the durable run."""
+        if isinstance(self._handle, WorkflowRun):
+            self._handle = weakref.ref(self._handle)
 
 
 class WorkflowRun:
@@ -64,7 +84,7 @@ class WorkflowRun:
                     self._successors[dependency].append(node_id)
         self._unfinished = len(compiled)
         self._unrecorded = len(compiled) if engine._journal is not None else 0
-        self._unreconciled = 0
+        self._confirmations: Optional[_PendingConfirmations] = None
         self._policy = workflow.failure_policy
         self._results = {
             item.node.node_id: NodeResult(
@@ -98,7 +118,7 @@ class WorkflowRun:
         run._successors = run._ready_entries = _EMPTY_MAP
         run._unfinished = 0
         run._unrecorded = 0
-        run._unreconciled = len(record.get("leases", ()))
+        run._confirmations = None
         run._policy = FailurePolicy.FAIL_FAST
         run._results = {node.node_id: node for node in record.pop("nodes")}
         run._contexts = _EMPTY_MAP
@@ -134,7 +154,13 @@ class WorkflowRun:
 
     @property
     def _key_prunable(self) -> bool:
-        return self.done and self._unreconciled == 0
+        return self.done and self._confirmations is None
+
+    def _hold_operations(self, count: int = 1) -> _PendingConfirmations:
+        if self._confirmations is None:
+            self._confirmations = _PendingConfirmations(self.run_id, 0, self)
+        self._confirmations.remaining += count
+        return self._confirmations
 
     def snapshot(self) -> RunResult:
         """Return a defensive snapshot; terminal UNKNOWN is not a stop confirmation."""

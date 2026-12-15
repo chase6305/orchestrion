@@ -10,7 +10,7 @@ from collections import OrderedDict, deque
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from orchestrion.schema import CommandValidationError
 from orchestrion.utils.errors import exception_description as _error_text
@@ -50,8 +50,8 @@ from .model import (
     _timeout,
 )
 from .ready_queue import ReadyEntry, ReadyNode, ReadyQueue
-from .recovery import _RecoveredLeases, restore_journal
-from .run import WorkflowRun
+from .recovery import restore_journal
+from .run import WorkflowRun, _PendingConfirmations
 
 # Limit one synchronous scheduling turn even when eager adapters finish inline.
 _DISPATCH_BATCH_SIZE = 128
@@ -152,9 +152,7 @@ class WorkflowEngine:
         self._submissions: Dict[str, Tuple[str, WorkflowRun]] = {}
         self._used = dict.fromkeys(self._resources, 0)
         self._leases: Dict[str, Tuple[ResourceClaim, ...]] = {}
-        self._quarantined: Dict[
-            str, Tuple[Union[WorkflowRun, _RecoveredLeases], str]
-        ] = {}
+        self._quarantined: Dict[str, Tuple[_PendingConfirmations, str]] = {}
         self._runs: Dict[str, WorkflowRun] = {}
         self._finished_runs: OrderedDict[str, RunStatus] = OrderedDict()
         self._workers = set()
@@ -554,13 +552,13 @@ class WorkflowEngine:
             },
             "quarantined": {
                 operation: {
-                    "run_id": run.run_id,
+                    "run_id": owner.run_id,
                     "node_id": node_id,
                     "claims": {
                         claim.resource: claim.units for claim in self._leases[operation]
                     },
                 }
-                for operation, (run, node_id) in self._quarantined.items()
+                for operation, (owner, node_id) in self._quarantined.items()
             },
         }
 
@@ -581,13 +579,15 @@ class WorkflowEngine:
                 "adapter is still draining; cannot release its resources"
             )
         owner, node_id = self._quarantined[operation_id]
-        run = owner if isinstance(owner, WorkflowRun) else None
-        last = owner._unreconciled == 1 and (run is None or not run._unfinished)
+        run = owner.handle()
+        last = owner.remaining == 1 and (run is None or not run._unfinished)
         self._record_journal(
             "_reconcile", owner.run_id, node_id, evidence, last, strict=True
         )
         self._quarantined.pop(operation_id)
-        owner._unreconciled -= 1
+        owner.remaining -= 1
+        if not owner.remaining and run is not None:
+            run._confirmations = None
         self._release(operation_id)
         if run is not None:
             run._emit(node_id, "reconciled", {"evidence": evidence})
@@ -907,14 +907,23 @@ class WorkflowEngine:
             run._deadline_timer.cancel()
         run._status = outcome or self._outcome(run)
         self._runs.pop(run.run_id)
-        # Definitions may contain large input data; handles only retain results
-        # and bounded events after completion. Only explicit submission keys and
-        # unresolved operations retain completed runs inside the engine.
+        # Definitions may contain large input data. Completed handles only
+        # retain results and bounded events.
         run._by_id.clear()
         run._remaining_dependencies.clear()
         run._successors.clear()
         run._ready_entries.clear()
         run._contexts.clear()
+        if (
+            run._confirmations is not None
+            and run.idempotency_key is None
+            and self._journal is not None
+            and self._journal_error is None
+            and not run._unrecorded
+        ):
+            # The journal can answer get_run() even after the caller drops
+            # its handle. Keep strong references when durable writes failed.
+            run._confirmations.release_results()
         run._done.set_result(None)
         if not self._runs:
             self._idle.set()
@@ -1280,8 +1289,8 @@ class WorkflowEngine:
                 status = NodeStatus.CANCELLED
             error = error or context.cancel_reason
         if status == NodeStatus.UNKNOWN:
-            self._quarantined[context.operation_id] = (run, node.node_id)
-            run._unreconciled += 1
+            owner = run._hold_operations()
+            self._quarantined[context.operation_id] = (owner, node.node_id)
         else:
             self._release(context.operation_id)
         if not draining:
