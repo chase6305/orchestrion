@@ -102,8 +102,10 @@ duplicate fields raises `JournalError` because the original value is ambiguous.
 Optional engine limits `max_input_bytes_per_node`, `max_output_bytes_per_node`
 and `max_feedback_bytes_per_report` measure compact ASCII JSON. The input limit
 applies to the template before admission, to the resolved inputs and to the
-schema's final payload. Each reference gets an independent copy and counts
-toward the same input limit. Copying stops when the budget is exhausted.
+schema's final payload. The compiler records each source once and checks
+every referenced path against its declared output schema. Ordering-only
+dependencies supply no data. Each reference gets an independent copy and
+counts toward the same input limit. Copying stops when the budget is exhausted.
 Oversized outputs fail before retention or downstream dispatch. Keep images and
 point clouds in artifact storage and pass references; these limits do not bound
 total process memory.

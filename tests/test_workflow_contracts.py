@@ -707,7 +707,16 @@ def test_known_invalid_output_reference_is_rejected_before_any_device_io(path):
             workflow = Workflow(
                 (
                     Node("detect", "detect"),
-                    Node("use", "echo", {"value": OutputRef("detect", path)}),
+                    # Sharing one dependency must not hide an invalid later path.
+                    Node(
+                        "use",
+                        "echo",
+                        {
+                            "frame": OutputRef("detect", ("frame",)),
+                            "value": OutputRef("detect", path),
+                        },
+                        after=("detect",),
+                    ),
                 )
             )
             with pytest.raises(ValueError, match="invalid output reference"):

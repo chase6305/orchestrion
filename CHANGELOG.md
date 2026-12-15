@@ -4,6 +4,9 @@
 
 - Capture dynamic output paths before admission and bind outputs directly
   into the bounded input copy. Stop at the first oversized binding.
+- Collect distinct output sources while copying workflow inputs. Skip a
+  second byte count for unchanged literals and ignore ordering-only
+  dependencies when preparing input data.
 - Hash workflow submissions in small batches. Existing durable fingerprints
   and nested workflow versions remain compatible.
 - Look up unkeyed history directly during SQLite pruning. Use the recovery

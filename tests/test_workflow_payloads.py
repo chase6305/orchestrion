@@ -341,6 +341,18 @@ def test_schema_expansion_is_rejected_before_admission(tmp_path):
     asyncio.run(scenario())
 
 
+def test_empty_input_mapping_still_requires_two_bytes():
+    async def noop(context, inputs):
+        return None
+
+    graph = Workflow((Node("n", "noop"),))
+    action = Action("noop", noop)
+    with pytest.raises(PayloadLimitError):
+        WorkflowEngine([action], max_input_bytes_per_node=1).validate(graph)
+    preview = WorkflowEngine([action], max_input_bytes_per_node=2).validate(graph)
+    assert preview["nodes"][0]["inputs"] == {}
+
+
 def test_large_literal_is_rejected_before_io_and_does_not_reserve_key(tmp_path):
     calls = []
 

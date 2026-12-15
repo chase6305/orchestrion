@@ -47,6 +47,7 @@ from .model import (
     ResourceClaim,
     RunStatus,
     Workflow,
+    _copy_payload,
     _name,
     _nonnegative_int,
     _positive_int,
@@ -1213,11 +1214,16 @@ class WorkflowEngine:
     ) -> Any:
         """Return expected validation/cancellation outcomes before final accounting."""
         node = item.node
-        inputs = resolve_inputs(
-            node.inputs,
-            {key: run._results[key].output for key in item.dependencies},
-            max_bytes=self._max_input_bytes,
-        )
+        if item.input_sources:
+            inputs = resolve_inputs(
+                node.inputs,
+                {key: run._results[key].output for key in item.input_sources},
+                max_bytes=self._max_input_bytes,
+            )
+        else:
+            # Literal inputs already passed the byte limit at admission.
+            # Ordering dependencies never contribute data to the payload.
+            inputs = _copy_payload(node.inputs)
         action = self._actions[node.action]
         if action.input_schema is not None:
             inputs = action.input_schema.validate(inputs)

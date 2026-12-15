@@ -132,9 +132,12 @@ def _snapshot(
     *,
     references: bool = False,
     max_bytes: Optional[int] = None,
+    input_sources: Optional[Dict[str, None]] = None,
     resolve_reference: Optional[Callable[[OutputRef], Any]] = None,
 ) -> Any:
-    """Copy finite JSON without deepcopy hooks; reject cycles and nonfinite data."""
+    """Copy finite JSON, recording template sources or resolving their outputs."""
+    if input_sources is not None:
+        references = True
     if max_bytes is None:
         if value is None or isinstance(value, int):
             return value
@@ -201,6 +204,8 @@ def _snapshot(
                 # Only the template may contain bindings. Visit the selected
                 # output as ordinary data, charging the same running budget.
                 return visit(resolve(item), None)
+            if input_sources is not None:
+                input_sources[item.node_id] = None
             if max_bytes is not None:
                 # The constructor already normalizes the path to a tuple of scalars.
                 charge(_REFERENCE_BYTES + max(0, len(item.path) - 1))
