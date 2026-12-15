@@ -235,11 +235,26 @@ even if the live engine blocked the adapter before it ran.
 
 The final node results and the run outcome share a synchronous commit. A
 one-node run without checkpoints therefore needs three commits for admission,
-dispatch and completion. Independent operations still commit their results
+dispatch and completion. By default, independent operations commit their results
 separately. If SQLite rejects only the final run update or its audit event,
 a savepoint lets the journal retain confirmed results. Recovery derives the
 outcome from those results. If the whole transaction rolls back, the previous
 dispatch intent remains and recovery quarantines the operation as `UNKNOWN`.
+
+For bursts of independent actions, `SQLiteJournal(path, result_batch_size=32)`
+allows up to 32 consecutive successes in one run to share a commit. A partial
+batch flushes by the next scheduler turn, before another engine journal write,
+before entering an adapter for another run or when the run finishes. There is
+no timer or open transaction while the batch fills. Dispatch intents and
+checkpoints retain their synchronous barriers. A serial chain or a checkpoint
+between each pair of results offers little opportunity to group writes.
+
+**Recovery tradeoff.** A live snapshot can show success before the journal
+does. If the process exits before a batch commits, every uncommitted intent
+recovers as `UNKNOWN` and keeps its claims, even for an action that returned
+success. Choose a size you can reconcile after an interruption. Leave
+`result_batch_size=1` for immediate independent result commits. The setting
+does not affect submission identity or how another process reads the file.
 
 Use a local filesystem and one journal/engine per device domain. The journal
 holds an exclusive lifetime lock; retain its `.owner` sidecar while alive and do
@@ -348,6 +363,7 @@ Start small on disk because the probe uses real synchronous commits.
 
 ```bash
 python -m examples.benchmark_workflow_journal --runs 16 --nodes 8 --keys 4 --events 1000 --repeats 5
+python -m examples.benchmark_workflow_journal --runs 7 --nodes 128 --result-batch-size 32
 ```
 
 The first `--keys` runs have distinct idempotency keys. The remaining runs leave
@@ -357,4 +373,5 @@ through engine entry, and peak Python allocations during a separate restart.
 The peak is `null` when allocation tracing is already active. Use the same Python,
 SQLite, temporary filesystem and journal mode for comparisons. A memory-backed
 temporary directory can isolate CPU costs but cannot measure durable storage
-latency.
+latency. For a disk comparison, run the second command with both
+`--result-batch-size 1` and `--result-batch-size 32`.

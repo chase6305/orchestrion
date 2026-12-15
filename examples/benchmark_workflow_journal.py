@@ -30,11 +30,15 @@ async def _noop(context, inputs):
     return None
 
 
-async def _write(path, runs, nodes, keys, events, mode):
+async def _write(path, runs, nodes, keys, events, mode, result_batch_size):
     graph = Workflow(tuple(Node(str(i), "noop") for i in range(nodes)))
     samples = []
+    # Keep the default probe usable against versions before group commits.
+    options = {} if result_batch_size == 1 else {"result_batch_size": result_batch_size}
     start = time.perf_counter()
-    with SQLiteJournal(path, max_events_per_run=events, journal_mode=mode) as journal:
+    with SQLiteJournal(
+        path, max_events_per_run=events, journal_mode=mode, **options
+    ) as journal:
         create_seconds = time.perf_counter() - start
         async with WorkflowEngine(
             [Action("noop", _noop)],
@@ -67,13 +71,19 @@ async def _restart(path, keys, events, mode):
 
 
 async def benchmark(
-    runs: int, nodes: int, keys: int, events: int, repeats: int, mode: str = "auto"
+    runs: int,
+    nodes: int,
+    keys: int,
+    events: int,
+    repeats: int,
+    mode: str = "auto",
+    result_batch_size: int = 1,
 ) -> dict:
     """Measure submit through completion, then journal open through engine entry."""
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "history.db"
         selected, create_seconds, write_seconds = await _write(
-            path, runs, nodes, keys, events, mode
+            path, runs, nodes, keys, events, mode, result_batch_size
         )
         restarts = [await _restart(path, keys, events, mode) for _ in range(repeats)]
         # Keep allocation tracing separate from wall-clock measurements.
@@ -93,6 +103,7 @@ async def benchmark(
             "nodes_per_run": nodes,
             "keyed_runs": keys,
             "max_events_per_run": events,
+            "result_batch_size": result_batch_size,
             "create_seconds": create_seconds,
             "submit_and_wait_seconds": write_seconds,
             "restart_repeats": repeats,
@@ -109,11 +120,14 @@ def main() -> None:
     parser.add_argument("--events", type=int, default=1000)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--mode", choices=("auto", "delete", "wal"), default="auto")
+    parser.add_argument("--result-batch-size", type=int, default=1)
     args = parser.parse_args()
     if min(args.runs, args.nodes, args.events, args.repeats) < 1:
         parser.error("runs, nodes, events and repeats must be positive")
     if not 0 <= args.keys <= args.runs:
         parser.error("keys must be between zero and runs")
+    if args.result_batch_size < 1:
+        parser.error("result batch size must be positive")
     print(json.dumps(asyncio.run(benchmark(**vars(args))), indent=2))
 
 

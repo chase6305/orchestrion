@@ -139,6 +139,11 @@ class SQLiteJournal:
     after closing the previous engine and journal to recover its device domain.
     The ``.owner`` sidecar is a SQLite lifetime lock and must not be deleted while
     an owner is alive. Process exit releases the lock automatically.
+
+    With ``result_batch_size > 1``, adjacent successful operations in one run
+    may commit together by the next scheduler turn. A crash before that commit
+    leaves the entire pending group uncertain. The default commits each
+    independent result immediately. Dispatch and checkpoints always stay durable.
     """
 
     def __init__(
@@ -147,10 +152,13 @@ class SQLiteJournal:
         *,
         max_events_per_run: int = 1000,
         journal_mode: str = "auto",
+        result_batch_size: int = 1,
     ) -> None:
         if sqlite3 is None:
             raise JournalError("this Python build has no SQLite support")
         _positive_int(max_events_per_run, "max_events_per_run")
+        _positive_int(result_batch_size, "result_batch_size")
+        self._result_batch_size = int.__int__(result_batch_size)
         if not isinstance(journal_mode, str) or journal_mode not in {
             "auto",
             "wal",

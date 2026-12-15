@@ -10,12 +10,15 @@ from examples.benchmark_workflow_runtime import benchmark
 def test_journal_probe_reopens_mixed_history_and_restores_tracing_state():
     tracing = tracemalloc.is_tracing()
     result = asyncio.run(
-        benchmark_journal(runs=2, nodes=2, keys=1, events=2, repeats=1)
+        benchmark_journal(
+            runs=2, nodes=2, keys=1, events=2, repeats=1, result_batch_size=2
+        )
     )
     assert result["create_seconds"] >= 0
     assert result["submit_and_wait_seconds"] >= 0
     assert result["restart_seconds"] >= 0
     assert result["keyed_runs"] == 1
+    assert result["result_batch_size"] == 2
     assert tracemalloc.is_tracing() == tracing
     if not tracing:
         assert result["restart_peak_python_bytes"] > 0

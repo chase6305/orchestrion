@@ -36,6 +36,7 @@ from .model import (
     ActionOutcome,
     ExecutionUncertain,
     FailurePolicy,
+    NodeResult,
     NodeStatus,
     Resource,
     ResourceClaim,
@@ -173,6 +174,7 @@ class WorkflowEngine:
             raise TypeError("journal must be SQLiteJournal or None")
         self._journal = journal
         self._dispatch_barrier = None if journal is None else DispatchBarrier(self)
+        self._pending_results: Optional[Tuple[str, List[NodeResult]]] = None
         self._journal_error: Optional[str] = None
         self._journal_loaded = False
         if journal is not None:
@@ -207,6 +209,11 @@ class WorkflowEngine:
     def _record_journal(self, method: str, *args, strict: bool = False) -> None:
         if self._journal is None:
             return
+        if self._pending_results is not None:
+            self._flush_results()
+        self._write_journal(method, *args, strict=strict)
+
+    def _write_journal(self, method: str, *args, strict: bool = False) -> None:
         if self._journal_error is not None:
             if strict:
                 raise JournalError(self._journal_error)
@@ -296,6 +303,7 @@ class WorkflowEngine:
             return
         self._driver_error = error
         self._closed = True
+        self._flush_results()
         self._clear_ready_queues()
         for run in tuple(self._runs.values()):
             self._stop_run(run, "scheduler_failed")
@@ -841,12 +849,40 @@ class WorkflowEngine:
             elif settlements is None and not run._unfinished and not run.done:
                 self._finished_runs[run.run_id] = self._outcome(run)
 
-    def _record_settlements(self, run: WorkflowRun, results) -> None:
+    def _flush_results(self, *, keep_run_id: Optional[str] = None) -> None:
+        """Drain a partial batch before switching runs, writes or scheduler turns."""
+        if self._pending_results is None:
+            return
+        run_id, results = self._pending_results
+        if run_id != keep_run_id:
+            self._pending_results = None
+            self._write_journal("_settle_many", run_id, results, None)
+
+    def _record_settlements(self, run: WorkflowRun, results: List[NodeResult]) -> None:
         # Successor admission can reenter cancellation while a predecessor's
         # settlement is still being assembled. Count records handed to the
         # journal, not just in-memory transitions, before finishing on disk.
         run._unrecorded -= len(results)
         outcome = self._outcome(run) if not run._unrecorded else None
+        # Only adjacent successes in one run may wait for the scheduler. No
+        # transaction spans a yield. A run's last result always commits now.
+        limit = self._journal._result_batch_size
+        if (
+            limit > 1
+            and len(results) == 1
+            and results[0].status is NodeStatus.SUCCEEDED
+            and self._driver_error is None
+            and self._journal_error is None
+        ):
+            self._flush_results(keep_run_id=run.run_id)
+            if self._pending_results is not None:
+                _, pending = self._pending_results
+                self._pending_results = None
+                pending.extend(results)
+                results = pending
+            if outcome is None and len(results) < limit and self._journal_error is None:
+                self._pending_results = (run.run_id, results)
+                return
         if len(results) == 1:
             self._record_journal("_settle", run.run_id, results[0], outcome)
         else:
@@ -913,6 +949,8 @@ class WorkflowEngine:
 
     def _advance_scheduler(self) -> bool:
         """Advance a bounded turn; report whether ready work needs another turn."""
+        if self._pending_results is not None:
+            self._flush_results()
         self._finish_completed_runs()
 
         if self._journal_error is not None:
@@ -1164,6 +1202,10 @@ class WorkflowEngine:
             )
             if commit_error is not None:
                 return ActionOutcome.failed("JournalError: " + commit_error)
+            # The dispatch commit may have released several different runs.
+            # Check budgets after any synchronous write for the preceding run.
+            if self._pending_results is not None:
+                self._flush_results(keep_run_id=run.run_id)
             self._check_run_deadline(run)
             if node_deadline is not None and self._loop.time() >= node_deadline:
                 self._expire_node(run, node.node_id)

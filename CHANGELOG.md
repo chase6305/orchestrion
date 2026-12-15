@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add opt-in SQLite `result_batch_size` for concurrent successes in one run.
+  The default remains one. Larger batches can leave more operations requiring
+  reconciliation if the process exits before commit.
 - Block adapter entry after a journal write fails, including peers released by
   the same dispatch commit before the engine's stop callback runs.
 - Preserve submission keys, operation identity and reconciliation evidence
