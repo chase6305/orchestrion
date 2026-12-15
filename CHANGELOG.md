@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Look up unkeyed history directly during SQLite pruning. Use the recovery
+  index to find unknown operations in wide workflows.
 - Report the count of prunable workflow keys without walking completed runs.
   Skip the retained tail when pruning old keys.
 - Detach pruned submission keys together so handle cleanup can safely reuse a

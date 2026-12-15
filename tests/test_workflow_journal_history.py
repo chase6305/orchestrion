@@ -388,6 +388,48 @@ def test_appending_one_event_does_not_scan_the_retained_history(tmp_path, evict)
     assert 0 < large < 3 * small
 
 
+@pytest.mark.parametrize("status", ["succeeded", "unknown"])
+def test_audit_pruning_skips_keyed_history(tmp_path, status):
+    def measure(size):
+        steps = 0
+
+        def tick():
+            nonlocal steps
+            steps += 1
+            return 0
+
+        with SQLiteJournal(tmp_path / f"{size}.db") as journal:
+            # Keep the same two unkeyed candidates amid a growing keyed history.
+            outcome = "needs_attention" if status == "unknown" else "succeeded"
+            runs = [(str(i), str(i), "hash", outcome) for i in range(size)]
+            runs.extend((name, None, None, "succeeded") for name in ("older", "newer"))
+            with journal._transaction() as db:
+                db.executemany(
+                    "INSERT INTO runs(run_id, idempotency_key, fingerprint, status, "
+                    "submitted_at, node_count, finished_at) VALUES(?, ?, ?, ?, 1, 1, 2)",
+                    runs,
+                )
+                db.execute(
+                    "INSERT INTO nodes(run_id, node_id, action, status, claims, "
+                    "lease_active) SELECT run_id, 'n', 'echo', "
+                    "CASE WHEN status='needs_attention' THEN 'unknown' ELSE status END, "
+                    "'{}', status='needs_attention' FROM runs"
+                )
+            db.set_progress_handler(tick, 1)
+            try:
+                assert journal.prune_completed_runs(1) == 1
+            finally:
+                db.set_progress_handler(None, 0)
+            assert journal.get_run("older") is None
+            assert journal.get_run("newer")["status"] == "succeeded"
+            assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == size + 1
+            return steps
+
+    small = measure(8)
+    large = measure(1024)
+    assert 0 < large < 3 * small
+
+
 def test_rolled_back_event_does_not_evict_a_committed_event(tmp_path):
     async def scenario():
         with SQLiteJournal(tmp_path / "cell.db", max_events_per_run=4) as journal:

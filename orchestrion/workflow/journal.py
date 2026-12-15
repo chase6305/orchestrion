@@ -61,7 +61,7 @@ class _RecoveryUpdate:
 
 
 # Keep Python functions out of the on-disk indexes so existing v1 writers can
-# still use the database. Recovery and pruning share the same protected IDs.
+# still use the database. Recovery and pruning share the protection checks.
 # Older SDK adapters could store NULL for a real key. A surviving fingerprint
 # must protect the record from pruning and bring it into recovery.
 _RETAINED_RUN = (
@@ -69,23 +69,27 @@ _RETAINED_RUN = (
 )
 _TRACKED_RUN = f"{_RETAINED_RUN} OR status='needs_attention'"
 _TRACKED_NODE = "lease_active<>0 OR status IN ('running','cancelling','unknown')"
-# A needs_attention header alone is sufficient to detect missing operations,
-# even when the last unknown node (and hence its lease) is gone.
-_RECOVERY_IDS = f"""
-    SELECT run_id FROM runs
-    WHERE ({_TRACKED_RUN}) AND (
-        {_RETAINED_RUN}
-        OR node_count<>(SELECT count(*) FROM nodes WHERE nodes.run_id=runs.run_id)
-        OR NOT EXISTS (
-            SELECT 1 FROM nodes WHERE nodes.run_id=runs.run_id AND status='unknown'
-        )
+# A needs_attention header still protects the run if the last unknown node
+# is missing. Repeat the partial index predicate so the status lookup skips
+# ordinary completed operations even when the unknown node comes last.
+_MISSING_OPERATION = f"""
+    node_count<>(SELECT count(*) FROM nodes WHERE nodes.run_id=runs.run_id)
+    OR NOT EXISTS (
+        SELECT 1 FROM nodes WHERE nodes.run_id=runs.run_id
+        AND ({_TRACKED_NODE}) AND status='unknown'
     )
-    UNION
-    SELECT run_id FROM nodes
-    WHERE ({_TRACKED_NODE}) AND (
+"""
+_UNRESOLVED_NODE = f"""
+    ({_TRACKED_NODE}) AND (
         lease_active<>0 OR status<>'unknown'
         OR NOT has_reconciliation(reconciled_at, reconciliation_evidence)
     )
+"""
+_RECOVERY_IDS = f"""
+    SELECT run_id FROM runs
+    WHERE ({_TRACKED_RUN}) AND ({_RETAINED_RUN} OR {_MISSING_OPERATION})
+    UNION
+    SELECT run_id FROM nodes WHERE {_UNRESOLVED_NODE}
 """
 
 
@@ -750,11 +754,25 @@ class SQLiteJournal:
         """Delete old settled, unkeyed records, preserving all unresolved leases."""
         keep_last = _history_offset(keep_last, "keep_last")
         with self._transaction() as db:
+            # Seek unkeyed candidates via the key index instead of materializing
+            # every retained ID. An empty partial index rules out all leases.
             cursor = db.execute(
-                "DELETE FROM runs WHERE rowid IN ("
-                "SELECT rowid FROM runs WHERE idempotency_key IS NULL "
-                f"AND finished_at IS NOT NULL AND run_id NOT IN ({_RECOVERY_IDS}) "
-                "ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
+                f"""
+                DELETE FROM runs WHERE rowid IN (
+                    SELECT rowid FROM runs
+                    WHERE idempotency_key IS NULL AND fingerprint IS NULL
+                    AND finished_at IS NOT NULL AND run_id IS NOT NULL
+                    AND (
+                        NOT EXISTS (SELECT 1 FROM nodes WHERE {_TRACKED_NODE})
+                        OR NOT EXISTS (
+                            SELECT 1 FROM nodes WHERE nodes.run_id=runs.run_id
+                            AND {_UNRESOLVED_NODE}
+                        )
+                    )
+                    AND (status<>'needs_attention' OR NOT ({_MISSING_OPERATION}))
+                    ORDER BY rowid DESC LIMIT -1 OFFSET ?
+                )
+                """,
                 (keep_last,),
             )
             return cursor.rowcount

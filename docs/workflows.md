@@ -337,10 +337,11 @@ last outstanding operation is confirmed. A rollback discards cached counts.
 If trimming removes fewer rows than required, the associated write fails.
 
 Engine key pruning commits to disk. `journal.prune_completed_runs(keep_last=...)`
-retains the newest eligible runs by submission order. It only removes completed
-unkeyed history and preserves unresolved operations, including unknown outcomes
-without both a finite reconciliation timestamp and nonblank evidence. SQLite
-may reuse the freed pages without shrinking the database file.
+retains the newest eligible runs by submission order. It looks up completed
+unkeyed records directly and checks their operations against the recovery
+index. It preserves unresolved operations, including unknown outcomes without
+both a finite reconciliation timestamp and nonblank evidence. SQLite may
+reuse the freed pages without shrinking the database file.
 
 For ticket devices, implement async `OperationBackend.submit/query/cancel` and
 bind `TicketAction(backend)` as the action handler. It sends
