@@ -233,11 +233,22 @@ forces rollback; explicit `"wal"` requires the fix. Use SQLite backup APIs for
 live backups. Synchronous commits run on the event loop; storage is not real-time.
 Close and drain the engine before closing the journal.
 
+The first open of an older version 1 journal builds two partial indexes. Allow
+time for a one-time scan of the runs and nodes tables. The file stays at version
+1. Later restarts read retained runs and their nodes in two queries, preserving
+submission order for key pruning and node order for restored results.
+
 `journal.get_run(run_id)` reads results, tickets, claims and reconciliation
-evidence. `journal.events(run_id, after=0)` reads bounded audit history; progress
-stays in memory. Engine key pruning commits to disk.
-`journal.prune_completed_runs(keep_last=...)` removes settled unkeyed history,
-preserving unresolved operations; it does not promise a smaller database file.
+evidence. `journal.events(run_id, after=0)` reads the audit history. The journal's
+`max_events_per_run` limits durable events separately from the engine's in-memory
+events. Progress stays in memory. Each append trims only that run, so changing
+the limit on reopen takes effect for a run when its next event commits.
+
+Engine key pruning commits to disk. `journal.prune_completed_runs(keep_last=...)`
+retains the newest eligible runs by submission order. It only removes completed
+unkeyed history and preserves unresolved operations, including unknown outcomes
+without valid reconciliation evidence. SQLite may reuse the freed pages without
+shrinking the database file.
 
 For ticket devices, implement async `OperationBackend.submit/query/cancel` and
 bind `TicketAction(backend)` as the action handler. It sends
@@ -309,3 +320,20 @@ callbacks that can follow an eager run's final result. It starts no worker pool
 or network service. Use the same script, parameters and environment for paired
 comparisons; these synthetic workloads do not predict device latency or general
 application throughput.
+
+## Journal benchmark
+
+Measure a series of no-op workflows and repeated restarts of their journal.
+Start small on disk because the probe uses real synchronous commits.
+
+```bash
+python -m examples.benchmark_workflow_journal --runs 16 --nodes 8 --keys 4 --events 1000 --repeats 5
+```
+
+The first `--keys` runs have distinct idempotency keys. The remaining runs leave
+unkeyed history. The report gives median time from submission through
+`run.wait()`, median time from opening the existing journal through engine entry,
+and peak Python allocations during a separate restart. The peak is `null` when
+allocation tracing is already active. Use the same Python, SQLite, temporary
+filesystem and journal mode for comparisons. A memory-backed temporary directory
+can isolate CPU costs but cannot measure durable storage latency.

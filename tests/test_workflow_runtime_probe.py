@@ -1,8 +1,23 @@
-"""The hardware-free runtime probe also runs on the supported Python floor."""
+"""Hardware-free benchmark probes also run on the supported Python floor."""
 
 import asyncio
+import tracemalloc
 
+from examples.benchmark_workflow_journal import benchmark as benchmark_journal
 from examples.benchmark_workflow_runtime import benchmark
+
+
+def test_journal_probe_reopens_mixed_history_and_restores_tracing_state():
+    tracing = tracemalloc.is_tracing()
+    result = asyncio.run(
+        benchmark_journal(runs=2, nodes=2, keys=1, events=2, repeats=1)
+    )
+    assert result["submit_and_wait_seconds"] >= 0
+    assert result["restart_seconds"] >= 0
+    assert result["keyed_runs"] == 1
+    assert tracemalloc.is_tracing() == tracing
+    if not tracing:
+        assert result["restart_peak_python_bytes"] > 0
 
 
 def test_runtime_probe_finishes_without_leaving_background_tasks():

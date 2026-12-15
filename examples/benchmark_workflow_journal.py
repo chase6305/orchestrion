@@ -1,0 +1,116 @@
+"""Measure durable no-op workflows and repeated restarts of the same journal.
+
+Run: python -m examples.benchmark_workflow_journal --runs 16 --nodes 8 --keys 4
+Each run writes real SQLite transactions to a temporary directory.
+"""
+
+import argparse
+import asyncio
+import gc
+import json
+import platform
+import sqlite3
+import statistics
+import tempfile
+import time
+import tracemalloc
+from pathlib import Path
+
+from orchestrion.workflow import (
+    Action,
+    Node,
+    RunStatus,
+    SQLiteJournal,
+    Workflow,
+    WorkflowEngine,
+)
+
+
+async def _noop(context, inputs):
+    return None
+
+
+async def _write(path, runs, nodes, keys, events, mode):
+    graph = Workflow(tuple(Node(str(i), "noop") for i in range(nodes)))
+    samples = []
+    with SQLiteJournal(path, max_events_per_run=events, journal_mode=mode) as journal:
+        async with WorkflowEngine(
+            [Action("noop", _noop)],
+            journal=journal,
+            max_nodes_per_run=nodes,
+            max_idempotency_keys=max(1, keys),
+        ) as engine:
+            for i in range(runs):
+                key = str(i) if i < keys else None
+                start = time.perf_counter()
+                run = engine.submit(graph, idempotency_key=key)
+                result = await run.wait(120)
+                samples.append(time.perf_counter() - start)
+                assert result.status == RunStatus.SUCCEEDED
+            assert len(journal.events(run.run_id)) == min(events, 2 * nodes + 2)
+        return journal.journal_mode, statistics.median(samples)
+
+
+async def _restart(path, keys, events, mode):
+    # Collect cycles from the preceding engine outside the measurement.
+    gc.collect()
+    start = time.perf_counter()
+    with SQLiteJournal(path, max_events_per_run=events, journal_mode=mode) as journal:
+        async with WorkflowEngine(
+            [], journal=journal, max_idempotency_keys=max(1, keys)
+        ) as engine:
+            elapsed = time.perf_counter() - start
+            assert engine.scheduler_snapshot()["idempotency_keys"]["retained"] == keys
+            return elapsed
+
+
+async def benchmark(
+    runs: int, nodes: int, keys: int, events: int, repeats: int, mode: str = "auto"
+) -> dict:
+    """Measure submit through completion, then journal open through engine entry."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "history.db"
+        selected, write_seconds = await _write(path, runs, nodes, keys, events, mode)
+        restarts = [await _restart(path, keys, events, mode) for _ in range(repeats)]
+        # Keep allocation tracing separate from wall-clock measurements.
+        peak = None
+        if not tracemalloc.is_tracing():
+            tracemalloc.start()
+            try:
+                await _restart(path, keys, events, mode)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        return {
+            "python": platform.python_version(),
+            "sqlite": sqlite3.sqlite_version,
+            "journal_mode": selected,
+            "runs": runs,
+            "nodes_per_run": nodes,
+            "keyed_runs": keys,
+            "max_events_per_run": events,
+            "submit_and_wait_seconds": write_seconds,
+            "restart_repeats": repeats,
+            "restart_seconds": statistics.median(restarts),
+            "restart_peak_python_bytes": peak,
+        }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runs", type=int, default=16)
+    parser.add_argument("--nodes", type=int, default=8)
+    parser.add_argument("--keys", type=int, default=0)
+    parser.add_argument("--events", type=int, default=1000)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--mode", choices=("auto", "delete", "wal"), default="auto")
+    args = parser.parse_args()
+    if min(args.runs, args.nodes, args.events, args.repeats) < 1:
+        parser.error("runs, nodes, events and repeats must be positive")
+    if not 0 <= args.keys <= args.runs:
+        parser.error("keys must be between zero and runs")
+    print(json.dumps(asyncio.run(benchmark(**vars(args))), indent=2))
+
+
+if __name__ == "__main__":
+    main()
