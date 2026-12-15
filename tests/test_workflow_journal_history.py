@@ -234,6 +234,41 @@ def test_rolled_back_event_does_not_evict_a_committed_event(tmp_path):
     asyncio.run(scenario())
 
 
+def test_ignored_audit_eviction_rolls_back_reconciliation(tmp_path):
+    async def lost(context, inputs):
+        raise ExecutionUncertain("no acknowledgement")
+
+    async def scenario():
+        path = tmp_path / "cell.db"
+        resources = [Resource("arm")]
+        action = Action("move", lost, (ResourceClaim("arm"),))
+        with SQLiteJournal(path, max_events_per_run=1) as journal:
+            async with WorkflowEngine([action], resources, journal=journal) as engine:
+                run = engine.submit(Workflow((Node("n", "move"),)))
+                await run.wait(2)
+                before = journal.events(run.run_id)
+                operation = run.operation_id("n")
+                journal._db.execute(
+                    "CREATE TEMP TRIGGER ignore_trim BEFORE DELETE ON events "
+                    "BEGIN SELECT RAISE(IGNORE); END"
+                )
+                with pytest.raises(JournalError, match="trim durable audit history"):
+                    engine.confirm_quiescent(operation, evidence="stationary")
+                assert operation in engine.resource_snapshot()["quarantined"]
+                assert journal.events(run.run_id) == before
+                assert journal.get_run(run.run_id)["nodes"][0]["lease_active"]
+                assert not journal._event_counts
+
+        with SQLiteJournal(path, max_events_per_run=1) as journal:
+            async with WorkflowEngine([], resources, journal=journal) as engine:
+                assert operation in engine.resource_snapshot()["quarantined"]
+                engine.confirm_quiescent(operation, evidence="checked again")
+                assert [e["kind"] for e in journal.events(run.run_id)] == ["reconciled"]
+                assert not journal._event_counts
+
+    asyncio.run(scenario())
+
+
 def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
     path = tmp_path / "cell.db"
 
@@ -325,7 +360,7 @@ def test_recovered_event_window_shares_its_cursor_with_reconciliations(tmp_path,
                 assert (await run.wait(2)).status is RunStatus.NEEDS_ATTENTION
 
     async def restart():
-        with SQLiteJournal(path) as journal:
+        with SQLiteJournal(path, max_events_per_run=limit) as journal:
             with patch(
                 "orchestrion.workflow.run.WorkflowEvent", wraps=WorkflowEvent
             ) as make:
@@ -340,8 +375,14 @@ def test_recovered_event_window_shares_its_cursor_with_reconciliations(tmp_path,
                     expected = [(name, "recovered", None) for name in names]
                     initial = run.events()
                     assert initial == run.events()
+                    statements = []
+                    journal._db.set_trace_callback(statements.append)
                     for name in reversed(names):
                         engine.confirm_quiescent(run.operation_id(name), evidence=name)
+                        keys = engine.scheduler_snapshot()["idempotency_keys"]
+                        assert keys["prunable"] == int(name == names[0])
+                        if name != names[0]:
+                            assert engine.prune_idempotency_keys(0) == 0
                         expected.append((name, "reconciled", {"evidence": name}))
                         events = run.events()
                         history = [(i, *entry) for i, entry in enumerate(expected, 1)]
@@ -355,6 +396,19 @@ def test_recovered_event_window_shares_its_cursor_with_reconciliations(tmp_path,
                             assert run.events(after=cursor) == tuple(
                                 e for e in current if e.sequence > cursor
                             )
+                    journal._db.set_trace_callback(None)
+                    counts = [
+                        s for s in statements
+                        if s.startswith("SELECT count(*) FROM events")
+                    ]
+                    assert len(counts) == 1
+                    assert not journal._event_counts
+                    assert engine.prune_idempotency_keys(0) == 1
+                    audit = journal.events(run.run_id)
+                    assert len(audit) == min(limit, 3 * len(names) + 2)
+                    assert [e["node_id"] for e in audit if e["kind"] == "reconciled"] == (
+                        list(reversed(names))[-limit:]
+                    )
 
     asyncio.run(first())
     asyncio.run(restart())

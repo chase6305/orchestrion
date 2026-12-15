@@ -65,6 +65,7 @@ class WorkflowRun:
                     self._successors[dependency].append(node_id)
         self._unfinished = len(compiled)
         self._unrecorded = len(compiled) if engine._journal is not None else 0
+        self._unreconciled = 0
         self._policy = workflow.failure_policy
         self._results = {
             item.node.node_id: NodeResult(
@@ -98,6 +99,7 @@ class WorkflowRun:
         run._successors = run._ready_entries = _EMPTY_MAP
         run._unfinished = 0
         run._unrecorded = 0
+        run._unreconciled = len(record.get("leases", ()))
         run._policy = FailurePolicy.FAIL_FAST
         run._results = {node.node_id: node for node in record.pop("nodes")}
         run._contexts = _EMPTY_MAP
@@ -130,6 +132,10 @@ class WorkflowRun:
     @property
     def done(self) -> bool:
         return self._done is None or self._done.done()
+
+    @property
+    def _key_prunable(self) -> bool:
+        return self.done and self._unreconciled == 0
 
     def snapshot(self) -> RunResult:
         """Return a defensive snapshot; terminal UNKNOWN is not a stop confirmation."""

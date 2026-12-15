@@ -134,7 +134,6 @@ def scheduler_snapshot(engine: "WorkflowEngine") -> Dict[str, Any]:
     for run in engine._runs.values():
         for result in run._results.values():
             counts[result.status.value] += 1
-    uncertain = {run.run_id for run, _ in engine._quarantined.values()}
     snapshot.update(
         {
             "closed": engine._closed,
@@ -161,8 +160,7 @@ def scheduler_snapshot(engine: "WorkflowEngine") -> Dict[str, Any]:
                 "retained": len(engine._submissions),
                 "limit": engine._max_idempotency_keys,
                 "prunable": sum(
-                    run.done and run.run_id not in uncertain
-                    for _, run in engine._submissions.values()
+                    run._key_prunable for _, run in engine._submissions.values()
                 ),
             },
         }

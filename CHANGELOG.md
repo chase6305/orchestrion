@@ -19,7 +19,8 @@
   results when only the final run update fails. Prevent feedback cleanup from
   cancelling an already terminal run or exposing an incomplete durable result.
 - Trim SQLite audit history without scanning retained events on each append.
-  Encode checkpoint data once for the operation and its audit event.
+  Reuse counts across late checkpoints and reconciliations, and roll back
+  incomplete evictions. Encode checkpoint data once for both journal records.
 - Add two partial indexes to version 1 journals and batch restart reads.
   Decode directly into results and build recovered events on demand. Protect
   unresolved operations from pruning when lease or reconciliation data is missing.

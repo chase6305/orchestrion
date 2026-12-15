@@ -518,13 +518,11 @@ class WorkflowEngine:
         keep_last = _nonnegative_int(keep_last, "keep_last")
         if len(self._submissions) <= keep_last:
             return 0
-        uncertain = {run.run_id for run, _ in self._quarantined.values()}
-        eligible = [
-            key
-            for key, (_, run) in self._submissions.items()
-            if run.done and run.run_id not in uncertain
+        removed = [
+            key for key, (_, run) in self._submissions.items() if run._key_prunable
         ]
-        removed = eligible[: max(0, len(eligible) - keep_last)]
+        if keep_last:
+            del removed[-keep_last:]
         if removed:
             self._record_journal("_prune_keys", removed, strict=True)
         for key in removed:
@@ -581,8 +579,12 @@ class WorkflowEngine:
                 "adapter is still draining; cannot release its resources"
             )
         run, node_id = self._quarantined[operation_id]
-        self._record_journal("_reconcile", run.run_id, node_id, evidence, strict=True)
+        last = run._unreconciled == 1 and not run._unfinished
+        self._record_journal(
+            "_reconcile", run.run_id, node_id, evidence, last, strict=True
+        )
         self._quarantined.pop(operation_id)
+        run._unreconciled -= 1
         self._release(operation_id)
         run._emit(node_id, "reconciled", {"evidence": evidence})
         self._wake.set()
@@ -1275,6 +1277,7 @@ class WorkflowEngine:
             error = error or context.cancel_reason
         if status == NodeStatus.UNKNOWN:
             self._quarantined[context.operation_id] = (run, node.node_id)
+            run._unreconciled += 1
         else:
             self._release(context.operation_id)
         if not draining:

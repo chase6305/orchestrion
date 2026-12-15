@@ -203,8 +203,8 @@ Set `Action(..., version="driver-v2")` when capability semantics change. Version
 participate in submission identity; handler implementations are not hashed.
 The engine uses the underlying text of string subclasses for submission keys,
 node IDs and references, resource names, action names and versions, and
-reconciliation evidence. A custom
-SQLite adapter on a subclass can no longer change these values on disk. If an
+reconciliation evidence. A custom SQLite adapter on a subclass can no longer
+change these values on disk. If an
 older writer applied such a conversion, verify the stored key before retrying
 the original submission. The journal cannot infer its previous spelling.
 Recovery rejects duplicate resource names in stored claims because choosing
@@ -268,8 +268,8 @@ live backups. Synchronous commits run on the event loop; storage is not real-tim
 Close and drain the engine before closing the journal.
 
 The first open of an older version 1 journal builds two partial indexes. Allow
-time for a one-time scan of the runs and nodes tables. The file stays at version
-1. Later restarts read retained runs and their nodes in two queries, preserving
+time for a one-time scan of the runs and nodes tables. The file stays at version 1.
+Later restarts read retained runs and their nodes in two queries, preserving
 submission order for key pruning and node order for restored results.
 Recovery validates each node before writing. For an unkeyed run without an
 active lease, it counts outcomes without retaining the individual results in
@@ -285,6 +285,9 @@ evidence. `journal.events(run_id, after=0)` reads the audit history. The journal
 `max_events_per_run` limits durable events separately from the engine's in-memory
 events. Progress stays in memory. Each append trims only that run, so changing
 the limit on reopen takes effect for a run when its next event commits.
+Late checkpoints and reconciliations reuse that run's event count until its
+last outstanding operation is confirmed. A rollback discards cached counts.
+If trimming removes fewer rows than required, the associated write fails.
 
 Engine key pruning commits to disk. `journal.prune_completed_runs(keep_last=...)`
 retains the newest eligible runs by submission order. It only removes completed
@@ -301,8 +304,8 @@ confirmation become `UNKNOWN`. Tickets use the same plain text for checkpoints,
 queries, cancellation and receipt matching. A blank ticket or a final receipt
 for a different ticket cannot release the lease. Action and operation errors
 also retain their underlying text across journal writes.
-Backend I/O must be bounded. Checkpoints replace
-previous metadata and have a 64 KiB compact ASCII JSON limit; a draining adapter
+Backend I/O must be bounded. Checkpoints replace previous metadata and have a
+64 KiB compact ASCII JSON limit. A draining adapter
 can persist a late ticket without changing the outcome or releasing its lease.
 
 RPC helper tasks close rejected coroutines and drain accepted work before

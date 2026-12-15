@@ -207,8 +207,8 @@ class SQLiteJournal:
             raise ValueError("a durable journal requires a filesystem path")
         self.path = str(Path(path).expanduser().resolve())
         self._event_limit = min(int.__int__(max_events_per_run), _MAX_ROWID)
-        # Only newly admitted, active runs have a known event count. Historical
-        # runs may have been written with a different retention limit.
+        # Track active runs and histories still receiving reconciliations.
+        # A reopened journal can have a different retention limit.
         self._event_counts: Dict[str, int] = {}
         self._pid = os.getpid()
         self._owner = None
@@ -370,24 +370,32 @@ class SQLiteJournal:
             self._trim_events(db, run_id)
 
     def _trim_events(self, db, run_id) -> None:
-        # Recovery, late checkpoints and reconciliation have no cached count.
-        order, offset = "DESC", self._event_limit
         count = self._event_counts.get(run_id)
-        if count is not None:
-            excess = count - self._event_limit
-            if excess <= 0:
-                return
-            self._event_counts[run_id] = self._event_limit
-            # Seek from the nearer end of the per-run index. A single append
-            # evicts one row even when other runs' sequences interleave.
-            if excess <= self._event_limit:
-                order, offset = "ASC", excess - 1
-        db.execute(
+        if count is None:
+            # Count once on the first late append or after a rollback, not on
+            # every acknowledgement of a wide interrupted dispatch.
+            count = db.execute(
+                "SELECT count(*) FROM events WHERE run_id=?", (run_id,)
+            ).fetchone()[0]
+            self._event_counts[run_id] = count
+        excess = count - self._event_limit
+        if excess <= 0:
+            return
+        # Seek from the nearer end of the per-run index. A single append
+        # evicts one row even when other runs' sequences interleave.
+        if excess <= self._event_limit:
+            order, offset = "ASC", excess - 1
+        else:
+            order, offset = "DESC", self._event_limit
+        cursor = db.execute(
             "DELETE FROM events WHERE run_id=? AND sequence <= ("
             "SELECT sequence FROM events WHERE run_id=? "
             f"ORDER BY sequence {order} LIMIT 1 OFFSET ?)",
             (run_id, run_id, offset),
         )
+        if cursor.rowcount != excess:
+            raise JournalError("failed to trim durable audit history")
+        self._event_counts[run_id] = self._event_limit
 
     def _admit(self, run, compiled, fingerprint) -> None:
         with self._transaction() as db:
@@ -509,7 +517,7 @@ class SQLiteJournal:
                 raise JournalError("missing durable checkpoint record")
             self._event(db, run_id, node_id, "checkpoint", payload, encoded=True)
 
-    def _reconcile(self, run_id: str, node_id: str, evidence: str) -> None:
+    def _reconcile(self, run_id: str, node_id: str, evidence: str, last: bool) -> None:
         with self._transaction() as db:
             cursor = db.execute(
                 "UPDATE nodes SET lease_active=0, reconciled_at=?, reconciliation_evidence=? "
@@ -519,6 +527,8 @@ class SQLiteJournal:
             if cursor.rowcount != 1:
                 raise JournalError("missing durable reconciliation record")
             self._event(db, run_id, node_id, "reconciled", {"evidence": evidence})
+            if last:
+                self._event_counts.pop(run_id, None)
 
     def _prune_keys(self, keys) -> None:
         with self._transaction() as db:
@@ -656,6 +666,7 @@ class SQLiteJournal:
                 if cursor.rowcount != 1:
                     raise JournalError("missing durable run during recovery")
                 self._event(db, run_id, None, "recovered", status.value)
+                self._event_counts.pop(run_id, None)
 
     def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
         """Read a defensive JSON-compatible record without contacting devices."""
@@ -705,6 +716,7 @@ class SQLiteJournal:
         if owner is not None and (not owner._closed or owner._runs or owner._workers):
             raise JournalInUse("close and drain the engine before closing its journal")
         self._db.close()
+        self._event_counts.clear()
         self._db = None
         self._lock.close()
         self._lock = None
