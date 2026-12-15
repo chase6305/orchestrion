@@ -1,6 +1,7 @@
 """Bounded audit history, retained handles and durable submission identity."""
 
 import asyncio
+import json
 import sqlite3
 from unittest.mock import patch
 
@@ -207,12 +208,18 @@ def test_checkpoint_is_encoded_once_and_read_as_independent_json(tmp_path):
                 run = engine.submit(Workflow((Node("n", "record"),)))
                 assert (await run.wait(1)).status == RunStatus.SUCCEEDED
                 node = journal.get_run(run.run_id)["nodes"][0]
-                event = next(
-                    e for e in journal.events(run.run_id) if e["kind"] == "checkpoint"
-                )
+                events = journal.events(run.run_id)
+                rows = journal._db.execute("SELECT * FROM events ORDER BY sequence")
+                assert events == [
+                    dict(row, detail=json.loads(row["detail"])) for row in rows
+                ]
+                event = next(e for e in events if e["kind"] == "checkpoint")
                 assert event["detail"] == node["checkpoint"] == ticket
                 event["detail"]["meta"].clear()
                 assert node["checkpoint"] == ticket
+                tail = journal.events(run.run_id, after=event["sequence"] - 1)
+                assert tail[0]["detail"] == ticket
+                assert tail[1:] == events[-2:]
                 node["output"]["value"] = 1
                 assert node["claims"] == {}
                 assert journal.get_run(run.run_id)["nodes"][0]["output"] == {}

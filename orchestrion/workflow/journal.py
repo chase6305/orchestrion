@@ -40,6 +40,11 @@ _APPLICATION_ID = 0x4F524348
 _VERSION = 1
 _MAX_ROWID = (1 << 63) - 1
 _ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"), ensure_ascii=True)
+_STATUS_DETAILS = {
+    _ENCODER.encode(status.value): status.value
+    for statuses in (NodeStatus, RunStatus)
+    for status in statuses
+}
 _NodeFactory = Callable[[dict, dict], Optional[NodeResult]]
 
 
@@ -138,6 +143,15 @@ def _read_json(value: Optional[str]) -> Any:
     if not isinstance(value, str):
         raise JournalError("invalid JSON storage in journal")
     return _DECODER.decode(value)
+
+
+def _event_detail(kind: str, value: Optional[str]) -> Any:
+    """Share known status strings. Decode all other JSON independently."""
+    if kind in ("settled", "finished", "recovered"):
+        status = _STATUS_DETAILS.get(value)
+        if status is not None:
+            return status
+    return _read_json(value)
 
 
 def _pending_nodes(run_id: str, compiled) -> Iterator[tuple]:
@@ -682,13 +696,23 @@ class SQLiteJournal:
         run_id = _name(run_id, "run ID")
         after = _history_offset(after, "after")
         try:
+            # Reuse the requested ID and repeated kind strings across a page.
+            rows = self._db.execute(
+                "SELECT sequence,node_id,kind,timestamp,detail FROM events "
+                "WHERE run_id=? AND sequence>? ORDER BY sequence",
+                (run_id, after),
+            )
+            kinds = {}
             return [
-                dict(row, detail=_read_json(row["detail"]))
-                for row in self._db.execute(
-                    "SELECT * FROM events WHERE run_id=? AND sequence>? "
-                    "ORDER BY sequence",
-                    (run_id, after),
-                )
+                {
+                    "sequence": sequence,
+                    "run_id": run_id,
+                    "node_id": node_id,
+                    "kind": kinds.setdefault(kind, kind),
+                    "timestamp": timestamp,
+                    "detail": _event_detail(kind, detail),
+                }
+                for sequence, node_id, kind, timestamp, detail in rows
             ]
         except (sqlite3.Error, ValueError) as exc:
             raise JournalError("cannot read journal events") from exc

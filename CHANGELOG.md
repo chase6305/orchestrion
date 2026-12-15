@@ -22,6 +22,8 @@
 - Trim SQLite audit history without scanning retained events on each append.
   Reuse counts across late checkpoints and reconciliations, and roll back
   incomplete evictions. Encode checkpoint data once for both journal records.
+- Reuse repeated text when reading SQLite events. Copy retained results and
+  in-memory events without revalidating the structure of each JSON tree.
 - Add two partial indexes to version 1 journals and batch restart reads.
   Decode directly into results and build recovered events on demand. Protect
   unresolved operations from pruning when lease or reconciliation data is missing.
