@@ -708,7 +708,7 @@ class SQLiteJournal:
             raise JournalError("cannot read run: " + run_id) from exc
 
     def events(self, run_id: str, *, after: int = 0) -> list:
-        """Read bounded durable audit events; progress feedback stays in memory."""
+        """Read this run's audit events after an exclusive database-wide cursor."""
         self._check_open()
         run_id = _name(run_id, "run ID")
         after = _history_offset(after, "after")

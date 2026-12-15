@@ -298,8 +298,13 @@ Later reconciliation events continue the sequence and count toward the same
 in-memory limit.
 
 `journal.get_run(run_id)` reads results, tickets, claims and reconciliation
-evidence. `journal.events(run_id, after=0)` reads the audit history. The journal's
-`max_events_per_run` limits durable events separately from the engine's in-memory
+evidence. `journal.events(run_id, after=0)` returns events for that run with a
+sequence greater than the cursor. Durable sequence numbers span the database.
+Other runs can account for gaps. Since `finished` now commits with the last
+`settled` event, it can appear earlier relative to events from concurrent runs.
+Use the last returned sequence as the next cursor.
+
+The journal's `max_events_per_run` limits durable events separately from in-memory
 events. Progress stays in memory. Each append trims only that run, so changing
 the limit on reopen takes effect for a run when its next event commits.
 Late checkpoints and reconciliations reuse that run's event count until its

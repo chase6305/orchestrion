@@ -164,6 +164,10 @@ def test_interleaved_dispatch_batches_keep_each_runs_event_limit(tmp_path, histo
                     assert all(
                         event["kind"] in {"settled", "finished"} for event in events
                     )
+                    if history_limit > 1:
+                        cursor = events[-2]["sequence"]
+                        assert events[-1]["sequence"] == cursor + 1
+                        assert journal.events(run.run_id, after=cursor) == events[-1:]
                     assert journal.events(run.run_id, after=events[-1]["sequence"]) == []
 
     asyncio.run(scenario())
