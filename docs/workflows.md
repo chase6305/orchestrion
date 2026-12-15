@@ -348,9 +348,10 @@ python -m examples.benchmark_workflow_journal --runs 16 --nodes 8 --keys 4 --eve
 ```
 
 The first `--keys` runs have distinct idempotency keys. The remaining runs leave
-unkeyed history. The report gives median time from submission through
-`run.wait()`, median time from opening the existing journal through engine entry,
-and peak Python allocations during a separate restart. The peak is `null` when
-allocation tracing is already active. Use the same Python, SQLite, temporary
-filesystem and journal mode for comparisons. A memory-backed temporary directory
-can isolate CPU costs but cannot measure durable storage latency.
+unkeyed history. The report gives the time to create the journal, median time
+from submission through `run.wait()`, median time from opening the existing journal
+through engine entry, and peak Python allocations during a separate restart.
+The peak is `null` when allocation tracing is already active. Use the same Python,
+SQLite, temporary filesystem and journal mode for comparisons. A memory-backed
+temporary directory can isolate CPU costs but cannot measure durable storage
+latency.

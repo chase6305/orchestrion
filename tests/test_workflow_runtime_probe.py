@@ -12,6 +12,7 @@ def test_journal_probe_reopens_mixed_history_and_restores_tracing_state():
     result = asyncio.run(
         benchmark_journal(runs=2, nodes=2, keys=1, events=2, repeats=1)
     )
+    assert result["create_seconds"] >= 0
     assert result["submit_and_wait_seconds"] >= 0
     assert result["restart_seconds"] >= 0
     assert result["keyed_runs"] == 1

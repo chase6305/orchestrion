@@ -33,7 +33,9 @@ async def _noop(context, inputs):
 async def _write(path, runs, nodes, keys, events, mode):
     graph = Workflow(tuple(Node(str(i), "noop") for i in range(nodes)))
     samples = []
+    start = time.perf_counter()
     with SQLiteJournal(path, max_events_per_run=events, journal_mode=mode) as journal:
+        create_seconds = time.perf_counter() - start
         async with WorkflowEngine(
             [Action("noop", _noop)],
             journal=journal,
@@ -48,7 +50,7 @@ async def _write(path, runs, nodes, keys, events, mode):
                 samples.append(time.perf_counter() - start)
                 assert result.status == RunStatus.SUCCEEDED
             assert len(journal.events(run.run_id)) == min(events, 2 * nodes + 2)
-        return journal.journal_mode, statistics.median(samples)
+        return journal.journal_mode, create_seconds, statistics.median(samples)
 
 
 async def _restart(path, keys, events, mode):
@@ -70,7 +72,9 @@ async def benchmark(
     """Measure submit through completion, then journal open through engine entry."""
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "history.db"
-        selected, write_seconds = await _write(path, runs, nodes, keys, events, mode)
+        selected, create_seconds, write_seconds = await _write(
+            path, runs, nodes, keys, events, mode
+        )
         restarts = [await _restart(path, keys, events, mode) for _ in range(repeats)]
         # Keep allocation tracing separate from wall-clock measurements.
         peak = None
@@ -89,6 +93,7 @@ async def benchmark(
             "nodes_per_run": nodes,
             "keyed_runs": keys,
             "max_events_per_run": events,
+            "create_seconds": create_seconds,
             "submit_and_wait_seconds": write_seconds,
             "restart_repeats": repeats,
             "restart_seconds": statistics.median(restarts),
