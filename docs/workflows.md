@@ -90,8 +90,10 @@ the node limit, replay key, deadline and failure handling for that call.
 
 If a `Node` subclass derives its action or dependencies from mutable inputs in
 `__post_init__`, compilation refreshes those fields before selecting the action's
-schema, version and resource claims. The engine uses a plain `Node` snapshot
-from then on. The input limit also applies to defaults added by the subclass.
+schema, version and resource claims. The compiled plan keeps the checked
+fields, merged claims and dependencies in one record per step. It releases
+the source definitions. The input limit also applies to defaults added by
+the subclass.
 
 If a custom schema rewrites an input binding, compilation captures the final
 template and rechecks the input limit, source nodes, paths and cycles before

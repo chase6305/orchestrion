@@ -232,8 +232,8 @@ def _pending_nodes(run_id: str, compiled) -> Iterator[tuple]:
             encoded = _json({claim.resource: claim.units for claim in previous})
         yield (
             run_id,
-            item.node.node_id,
-            item.node.action,
+            item.node_id,
+            item.action,
             item.action_version,
             "pending",
             encoded,

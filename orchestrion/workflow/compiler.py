@@ -1,15 +1,16 @@
 """Validate the whole graph before any adapter can perform device I/O."""
 
 from collections import defaultdict, deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from hashlib import sha256
 from json import JSONEncoder
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple, Union
 
 from orchestrion.schema import CommandValidationError
 
 from .actions import Action
 from .model import (
+    FailurePolicy,
     Node,
     OutputRef,
     Resource,
@@ -20,13 +21,46 @@ from .model import (
 )
 
 
+class WorkflowSettings(NamedTuple):
+    """A fixed scope only needs the policy and deadline after compilation."""
+
+    failure_policy: FailurePolicy
+    timeout: Optional[float]
+
+
 @dataclass(frozen=True)
 class CompiledNode:
-    node: Node
+    """One execution record with normalized claims, edges and input bindings."""
+
+    # Python 3.9 lacks dataclass slots. Retention probes need weak references.
+    __slots__ = (
+        "node_id",
+        "action",
+        "inputs",
+        "priority",
+        "timeout",
+        "stop_timeout",
+        "dependencies",
+        "claims",
+        "action_version",
+        "input_sources",
+        "__weakref__",
+    )
+
+    node_id: str
+    action: str
+    inputs: Dict[str, Any]
+    priority: int
+    timeout: Optional[float]
+    stop_timeout: Optional[float]
     dependencies: Tuple[str, ...]
     claims: Tuple[ResourceClaim, ...]
-    action_version: Optional[str] = None
-    input_sources: Tuple[str, ...] = ()
+    action_version: Optional[str]
+    input_sources: Tuple[str, ...]
+
+    def __reduce__(self):
+        # A copied workflow_action must rebuild frozen slots via the constructor.
+        return type(self), tuple(getattr(self, field.name) for field in fields(self))
 
 
 def _is_output_reference(value: Any) -> bool:
@@ -71,14 +105,11 @@ def check_claims(
             raise ValueError("claim exceeds capacity: " + claim.resource)
 
 
-def _capture_node(node: Node, limit: Optional[int]) -> Tuple[Node, Tuple[str, ...]]:
-    """Resolve input-derived metadata before looking up an action or its claims."""
-    if type(node) is not Node:
-        # A subclass can derive its action or dependencies in __post_init__.
-        # Run it once on the latest inputs, then own a plain execution definition.
-        inputs = _snapshot(node.inputs, references=True, max_bytes=limit)
-        node = replace(node, inputs=inputs)
-    owned = Node(
+def _refresh_node(node: Node, limit: Optional[int]) -> Tuple[Node, Mapping[str, Any]]:
+    """Refresh fields derived by a subclass before selecting the action."""
+    inputs = _snapshot(node.inputs, references=True, max_bytes=limit)
+    node = replace(node, inputs=inputs)
+    metadata = Node(
         node.node_id,
         node.action,
         after=node.after,
@@ -87,18 +118,30 @@ def _capture_node(node: Node, limit: Optional[int]) -> Tuple[Node, Tuple[str, ..
         timeout=node.timeout,
         stop_timeout=node.stop_timeout,
     )
-    inputs = node.inputs
+    return metadata, node.inputs
+
+
+def _capture_inputs(
+    inputs: Mapping[str, Any], limit: Optional[int]
+) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
+    """Isolate a template and record each source once in encounter order."""
     if type(inputs) is dict and not inputs and (limit is None or limit >= 2):
-        return owned, ()
+        return {}, ()
     if limit is None and type(inputs) is not dict and isinstance(inputs, Mapping):
         inputs = dict(inputs)
-    # Record each source once, even for a template with many identical bindings.
     sources = {}
     inputs = _snapshot(inputs, max_bytes=limit, input_sources=sources)
     if not isinstance(inputs, dict):
         raise TypeError("node inputs must be a mapping")
-    object.__setattr__(owned, "inputs", inputs)
-    return owned, tuple(sources)
+    return inputs, tuple(sources)
+
+
+def _dependencies(after: Tuple[str, ...], sources: Tuple[str, ...]) -> Tuple[str, ...]:
+    if not after:
+        return sources
+    if sources or len(after) > 1:
+        return tuple(dict.fromkeys((*after, *sources)))
+    return after
 
 
 def compile_workflow(
@@ -113,65 +156,77 @@ def compile_workflow(
         raise TypeError("expected a Workflow")
     if len(workflow.nodes) > max_nodes:
         raise ValueError("workflow exceeds max_nodes_per_run")
-    # Drain templates in order so large graphs never need two full sets of
-    # schema inputs. The output schemas also index forward dependencies.
-    definitions = deque()
+    nodes: Dict[str, CompiledNode] = {}
     output_schemas = {}
-    for original in workflow.nodes:
-        node, sources = _capture_node(original, max_input_bytes)
-        if node.node_id in output_schemas:
-            raise ValueError("duplicate node ID: " + node.node_id)
+    for node in workflow.nodes:
+        if type(node) is Node:
+            template = node.inputs
+        else:
+            node, template = _refresh_node(node, max_input_bytes)
+        inputs, sources = _capture_inputs(template, max_input_bytes)
+        node_id = node.node_id
+        if node_id in nodes:
+            raise ValueError("duplicate node ID: " + node_id)
         if node.action not in actions:
             raise ValueError("unknown action: " + node.action)
         action = actions[node.action]
-        # Registered action claims are immutable and already normalized. Only
-        # node-level overrides require merging and allocating new claim objects.
+        # Registered claims are already normalized. Only node overrides need
+        # another merge. Store the final plan without retaining the source node.
         claims = (
             merge_claims(action.claims, node.claims) if node.claims else action.claims
         )
         check_claims(claims, resources)
         schema = action.input_schema
+        nodes[node_id] = CompiledNode(
+            node_id=node_id,
+            action=action.name,
+            inputs=inputs,
+            priority=node.priority,
+            timeout=node.timeout,
+            stop_timeout=node.stop_timeout,
+            dependencies=(
+                node.after if schema is not None else _dependencies(node.after, sources)
+            ),
+            claims=claims,
+            action_version=action.version,
+            input_sources=sources if schema is None else (),
+        )
         if schema is not None:
             if sources:
-                schema.validate_template(node.inputs, is_deferred=_is_output_reference)
+                schema.validate_template(inputs, is_deferred=_is_output_reference)
             else:
-                schema.validate(dict(node.inputs))
-            sources = ()
-        definitions.append((node, claims, action, sources))
-        output_schemas[node.node_id] = action.output_schema
+                schema.validate(dict(inputs))
+        if action.output_schema is not None:
+            output_schemas[node_id] = action.output_schema
 
-    nodes: Dict[str, CompiledNode] = {}
     successors = defaultdict(list)
     indegree = {}
     ready = deque()
-    while definitions:
-        node, claims, action, sources = definitions.popleft()
-        node_id = node.node_id
-        # A schema can rewrite earlier bindings or retain the dictionary.
-        # Capture the final template before deriving paths and dependencies.
-        if action.input_schema is not None:
-            node, sources = _capture_node(node, max_input_bytes)
-        dependencies = node.after
-        if not dependencies:
-            dependencies = sources
-        elif sources or len(dependencies) > 1:
-            dependencies = tuple(dict.fromkeys((*dependencies, *sources)))
-        nodes[node_id] = CompiledNode(
-            node, dependencies, claims, action.version, sources
-        )
+    for node_id, item in nodes.items():
+        if actions[item.action].input_schema is not None:
+            # A schema can rewrite earlier bindings or retain a dictionary.
+            # Complete this entry from the final template and its explicit edges.
+            inputs, sources = _capture_inputs(item.inputs, max_input_bytes)
+            item = nodes[node_id] = replace(
+                item,
+                inputs=inputs,
+                input_sources=sources,
+                dependencies=_dependencies(item.dependencies, sources),
+            )
+        dependencies = item.dependencies
         if dependencies:
             indegree[node_id] = len(dependencies)
         else:
             ready.append(node_id)
         for dependency in dependencies:
-            if dependency not in output_schemas:
+            if dependency not in nodes:
                 raise ValueError("unknown dependency: " + dependency)
             successors[dependency].append(node_id)
         # Only declared output schemas need to inspect individual paths.
-        if not sources or all(output_schemas[key] is None for key in sources):
+        if not output_schemas or output_schemas.keys().isdisjoint(item.input_sources):
             continue
-        for reference in _output_references(node.inputs):
-            schema = output_schemas[reference.node_id]
+        for reference in _output_references(item.inputs):
+            schema = output_schemas.get(reference.node_id)
             if schema is not None:
                 try:
                     schema.validate_path(reference.path)
@@ -266,17 +321,16 @@ def _tag_input(value: Any) -> tuple:
 
 
 def _fingerprint_node(item: CompiledNode) -> tuple:
-    node = item.node
     return (
-        node.node_id,
-        node.action,
+        item.node_id,
+        item.action,
         item.action_version,
-        _tag_input(node.inputs) if node.inputs else ("object", ()),
+        _tag_input(item.inputs) if item.inputs else ("object", ()),
         sorted(item.dependencies) if len(item.dependencies) > 1 else item.dependencies,
         [(claim.resource, claim.units) for claim in item.claims] if item.claims else (),
-        node.priority,
-        node.timeout,
-        node.stop_timeout,
+        item.priority,
+        item.timeout,
+        item.stop_timeout,
     )
 
 
@@ -285,7 +339,7 @@ def _fingerprint_bytes(value: Any) -> bytes:
 
 
 def submission_fingerprint(
-    workflow: Workflow, compiled: Tuple[CompiledNode, ...]
+    workflow: Union[Workflow, WorkflowSettings], compiled: Tuple[CompiledNode, ...]
 ) -> str:
     """Hash the v1 JSON definition in FIFO order, tagging one batch at a time."""
     header = (workflow.failure_policy.value, workflow.timeout)

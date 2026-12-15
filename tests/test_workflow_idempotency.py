@@ -644,7 +644,7 @@ def test_ready_queue_preparation_failure_releases_admission_and_allows_key_reuse
 
         def fail_preparation(run, item):
             prepare(run, item)
-            attempts.append(item.node.node_id)
+            attempts.append(item.node_id)
             if len(attempts) == failure_at:
                 raise RuntimeError("ready queue preparation failed")
 

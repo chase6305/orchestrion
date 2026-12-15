@@ -5,6 +5,7 @@ import gc
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from copy import deepcopy
 
 import pytest
 
@@ -619,7 +620,7 @@ def test_scope_runs_exactly_the_steps_used_for_the_version():
         scope = workflow_action("scope", plan, actions)
         baseline = workflow_action("scope", Workflow(plan.nodes), actions)
         assert scope.version == baseline.version
-        async with WorkflowEngine([scope]) as engine:
+        async with WorkflowEngine([deepcopy(scope)]) as engine:
             run = engine.submit(Workflow((Node("s", "scope"),)))
             assert (await run.wait(1)).status == RunStatus.SUCCEEDED
             assert calls == ["main", "probe-1"]

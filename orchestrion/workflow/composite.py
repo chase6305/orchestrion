@@ -11,7 +11,7 @@ from orchestrion.utils.errors import exception_description
 from orchestrion.utils.logger import log_error
 
 from .actions import Action, ActionContext
-from .compiler import submission_fingerprint
+from .compiler import WorkflowSettings, submission_fingerprint
 from .engine import WorkflowEngine
 from .model import (
     ActionCancelled,
@@ -187,7 +187,7 @@ class _WorkflowAction:
         workflow, compiled = registry._prepare(workflow)
         # Keep exactly the captured templates used for the version. Rebuilding
         # a subclass or rerunning a template hook can select different work.
-        self._workflow = replace(workflow, nodes=tuple(item.node for item in compiled))
+        self._workflow = WorkflowSettings(workflow.failure_policy, workflow.timeout)
         self._compiled = compiled
         self._actions = tuple(registry._actions.values())
         self.resources = tuple(registry._resources.values())

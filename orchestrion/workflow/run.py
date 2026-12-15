@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from .actions import ActionContext
-from .compiler import CompiledNode
+from .compiler import CompiledNode, WorkflowSettings
 from .diagnostics import explain_node
 from .model import (
     FailurePolicy,
@@ -60,7 +60,7 @@ class WorkflowRun:
     def __init__(
         self,
         engine: "WorkflowEngine",
-        workflow: Workflow,
+        workflow: Union[Workflow, WorkflowSettings],
         compiled: Tuple[CompiledNode, ...],
         idempotency_key: Optional[str] = None,
     ) -> None:
@@ -73,13 +73,13 @@ class WorkflowRun:
         )
         self._deadline_timer = None
         self._deadline_expired = False
-        self._by_id = {item.node.node_id: item for item in compiled}
+        self._by_id = {item.node_id: item for item in compiled}
         self._remaining_dependencies: Dict[str, int] = {}
         self._successors: Dict[str, List[str]] = defaultdict(list)
         self._ready_entries: Dict[str, ReadyEntry] = {}
         for item in compiled:
             if item.dependencies:
-                node_id = item.node.node_id
+                node_id = item.node_id
                 self._remaining_dependencies[node_id] = len(item.dependencies)
                 for dependency in item.dependencies:
                     self._successors[dependency].append(node_id)
@@ -88,8 +88,8 @@ class WorkflowRun:
         self._confirmations: Optional[_PendingConfirmations] = None
         self._policy = workflow.failure_policy
         self._results = {
-            item.node.node_id: NodeResult(
-                item.node.node_id, item.node.action, action_version=item.action_version
+            item.node_id: NodeResult(
+                item.node_id, item.action, action_version=item.action_version
             )
             for item in compiled
         }

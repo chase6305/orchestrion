@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
 from itertools import islice
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from orchestrion.schema import CommandValidationError
 from orchestrion.utils.errors import exception_description as _error_text
@@ -22,6 +22,7 @@ from .actions import Action, ActionContext
 from .async_tools import find_task_owner
 from .compiler import (
     CompiledNode,
+    WorkflowSettings,
     check_claims,
     compile_workflow,
     describe_inputs,
@@ -429,15 +430,13 @@ class WorkflowEngine:
         )
         if self._journal is not None:
             for item in compiled:
-                _check_journal_text(item.node.node_id, "node ID")
-                _check_journal_text(item.node.action, "action name")
+                _check_journal_text(item.node_id, "node ID")
+                _check_journal_text(item.action, "action name")
                 if item.action_version is not None:
                     _check_journal_text(item.action_version, "action version")
         return compiled
 
-    def _prepare(
-        self, workflow: Workflow
-    ) -> Tuple[Workflow, Tuple[CompiledNode, ...]]:
+    def _prepare(self, workflow: Workflow) -> Tuple[Workflow, Tuple[CompiledNode, ...]]:
         """Read subclass fields once for validation, identity and scheduling."""
         if type(workflow) is not Workflow and isinstance(workflow, Workflow):
             # A computed node sequence can grow between the count and iteration.
@@ -455,15 +454,15 @@ class WorkflowEngine:
             "timeout": workflow.timeout,
             "nodes": [
                 {
-                    "node_id": item.node.node_id,
-                    "action": item.node.action,
+                    "node_id": item.node_id,
+                    "action": item.action,
                     "action_version": item.action_version,
-                    "inputs": describe_inputs(item.node.inputs),
+                    "inputs": describe_inputs(item.inputs),
                     "after": list(item.dependencies),
                     "claims": {claim.resource: claim.units for claim in item.claims},
-                    "priority": item.node.priority,
-                    "timeout": item.node.timeout,
-                    "stop_timeout": item.node.stop_timeout,
+                    "priority": item.priority,
+                    "timeout": item.timeout,
+                    "stop_timeout": item.stop_timeout,
                 }
                 for item in compiled
             ],
@@ -492,7 +491,7 @@ class WorkflowEngine:
 
     def _admit(
         self,
-        workflow: Workflow,
+        workflow: Union[Workflow, WorkflowSettings],
         compiled: Tuple[CompiledNode, ...],
         idempotency_key: Optional[str] = None,
     ) -> WorkflowRun:
@@ -760,7 +759,7 @@ class WorkflowEngine:
         if run._results[node_id].status.terminal:
             return
         run._transition(node_id, NodeStatus.CANCELLING, error=reason)
-        budget = run._by_id[node_id].node.stop_timeout
+        budget = run._by_id[node_id].stop_timeout
         if budget is None:
             budget = self._stop_timeout
         if budget is not None:
@@ -895,14 +894,14 @@ class WorkflowEngine:
     def _make_ready(self, run: WorkflowRun, item: CompiledNode) -> None:
         if self._closed:
             return
-        node_id = item.node.node_id
+        node_id = item.node_id
         run._transition(node_id, NodeStatus.READY)
         # Evicting a feedback event can run an SDK finalizer that stops the run.
         if self._closed or run._results[node_id].status != NodeStatus.READY:
             return
         self._ready_sequence += 1
         ready_node = ReadyNode(run, item)
-        entry = (-item.node.priority, self._ready_sequence, ready_node)
+        entry = (-item.priority, self._ready_sequence, ready_node)
         run._ready_entries[node_id] = entry
         for claim in item.claims:
             self._resource_waiters[claim.resource].push(entry)
@@ -1102,7 +1101,7 @@ class WorkflowEngine:
             # Waiting graphs have their own timers. Check only this candidate
             # before reserving anything, even if the loop delayed its timer.
             self._check_run_deadline(run)
-            node_id = item.node.node_id
+            node_id = item.node_id
             if run._ready_entries.get(node_id) is not entry or not self._can_start(entry):
                 continue
             context = ActionContext(
@@ -1171,12 +1170,12 @@ class WorkflowEngine:
         if context.operation_id in self._draining:
             self._draining.remove(context.operation_id)
             context._finish()
-            run._contexts.pop(item.node.node_id, None)
+            run._contexts.pop(item.node_id, None)
             self._running_count -= 1
-            run._emit(item.node.node_id, "adapter_drained")
+            run._emit(item.node_id, "adapter_drained")
             self._wake.set()
         exception = None if worker.cancelled() else worker.exception()
-        if run._results[item.node.node_id].status.terminal:
+        if run._results[item.node_id].status.terminal:
             if exception is not None or worker.cancelled():
                 # The action outcome can be confirmed before successor admission
                 # fails. Preserve that outcome and stop the remaining scheduler
@@ -1205,10 +1204,9 @@ class WorkflowEngine:
     async def _execute(
         self,
         run: WorkflowRun,
-        item: CompiledNode,
+        node: CompiledNode,
         context: ActionContext,
     ) -> None:
-        node = item.node
         timer = None
         node_deadline = None
         output = None
@@ -1234,7 +1232,7 @@ class WorkflowEngine:
                 status = NodeStatus.CANCELLED
                 error = context.cancel_reason
             else:
-                outcome = await self._invoke_action(run, item, context, node_deadline)
+                outcome = await self._invoke_action(run, node, context, node_deadline)
                 if isinstance(outcome, ActionOutcome):
                     status, output, error = (
                         outcome.status,
@@ -1286,7 +1284,7 @@ class WorkflowEngine:
                 and self._loop.time() >= context._stop_deadline
             ):
                 self._stop_confirmation_expired(run, node.node_id, context)
-            self._settle(run, item, context, status, output=output, error=error)
+            self._settle(run, node, context, status, output=output, error=error)
         except (Exception, asyncio.CancelledError) as exc:
             # Keep accounting faults inside the owned coroutine. In particular,
             # an eager factory can fail before returning its already-done Task.
@@ -1300,16 +1298,15 @@ class WorkflowEngine:
     async def _invoke_action(
         self,
         run: WorkflowRun,
-        item: CompiledNode,
+        node: CompiledNode,
         context: ActionContext,
         node_deadline: Optional[float],
     ) -> Any:
         """Return expected validation/cancellation outcomes before final accounting."""
-        node = item.node
-        if item.input_sources:
+        if node.input_sources:
             inputs = resolve_inputs(
                 node.inputs,
-                {key: run._results[key].output for key in item.input_sources},
+                {key: run._results[key].output for key in node.input_sources},
                 max_bytes=self._max_input_bytes,
             )
         else:
@@ -1384,7 +1381,7 @@ class WorkflowEngine:
     def _settle(
         self,
         run: WorkflowRun,
-        item: CompiledNode,
+        node: CompiledNode,
         context: ActionContext,
         status: NodeStatus,
         *,
@@ -1392,7 +1389,6 @@ class WorkflowEngine:
         error: Optional[str] = None,
         draining: bool = False,
     ) -> None:
-        node = item.node
         if run._results[node.node_id].status.terminal:
             return
         stop_timer = self._stop_timers.pop(context.operation_id, None)
