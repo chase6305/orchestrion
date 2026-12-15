@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Preserve submission keys, operation identity and reconciliation evidence
+  when an SDK string subclass has a custom SQLite adapter.
 - Commit the last SQLite node results and run outcome together. Keep confirmed
   results when only the final run update fails. Prevent feedback cleanup from
   cancelling an already terminal run or exposing an incomplete durable result.

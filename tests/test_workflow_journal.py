@@ -86,6 +86,64 @@ def test_completed_submission_replays_across_restart_and_prunes_durably(tmp_path
         assert journal._load() == []
 
 
+def test_sqlite_adapters_cannot_rewrite_operation_identity_or_evidence(tmp_path):
+    path = tmp_path / "cell.db"
+    calls = []
+
+    class Label(str):
+        def __conform__(self, protocol):
+            return "adapted"
+
+        def __str__(self):
+            return "display"
+
+        def strip(self):
+            return "not blank"
+
+    async def lost(context, inputs):
+        calls.append(context.operation_id)
+        raise ExecutionUncertain("missing response")
+
+    async def first():
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [Action("move", lost, version=Label("v1"))], journal=journal
+            ) as engine:
+                run = engine.submit(
+                    Workflow((Node(Label("lift/1"), Label("move")),)),
+                    idempotency_key=Label("once"),
+                )
+                assert (await run.wait(2)).status is RunStatus.NEEDS_ATTENTION
+                operation = run.operation_id("lift/1")
+                with pytest.raises(ValueError, match="quiescence evidence"):
+                    engine.confirm_quiescent(operation, evidence=Label(" \t "))
+                assert operation in engine.resource_snapshot()["quarantined"]
+                engine.confirm_quiescent(operation, evidence=Label("verified idle"))
+                node = journal.get_run(Label(run.run_id))["nodes"][0]
+                assert node["reconciliation_evidence"] == "verified idle"
+                assert journal.events(Label(run.run_id))[-1]["detail"] == {
+                    "evidence": "verified idle"
+                }
+
+    async def restart():
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [Action("move", lost, version="v1")], journal=journal
+            ) as engine:
+                run = engine.submit(
+                    Workflow((Node("lift/1", "move"),)), idempotency_key="once"
+                )
+                result = await run.wait(2)
+                assert calls == [run.operation_id("lift/1")]
+                assert engine.get_run_by_key(Label("once")) is run
+                assert result.nodes["lift/1"].action == "move"
+                assert result.nodes["lift/1"].action_version == "v1"
+                assert not engine.resource_snapshot()["quarantined"]
+
+    asyncio.run(first())
+    asyncio.run(restart())
+
+
 def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
     path = tmp_path / "cell.db"
 

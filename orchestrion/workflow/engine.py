@@ -407,7 +407,7 @@ class WorkflowEngine:
         # admitting another command or replacing the driver reference.
         self._check_admission_open()
         if idempotency_key is not None:
-            _name(idempotency_key, "idempotency_key")
+            idempotency_key = _name(idempotency_key, "idempotency_key")
         compiled = None
         fingerprint = None
         if idempotency_key is not None:
@@ -494,7 +494,7 @@ class WorkflowEngine:
     def get_run_by_key(self, idempotency_key: str) -> Optional[WorkflowRun]:
         """Look up a retained run, including after the engine has closed."""
         self._check_loop()
-        _name(idempotency_key, "idempotency_key")
+        idempotency_key = _name(idempotency_key, "idempotency_key")
         retained = self._submissions.get(idempotency_key)
         return None if retained is None else retained[1]
 
@@ -563,7 +563,9 @@ class WorkflowEngine:
         never resends a command or changes its historical UNKNOWN outcome.
         """
         self._check_loop()
-        _name(evidence, "quiescence evidence")
+        evidence = _name(evidence, "quiescence evidence")
+        if isinstance(operation_id, str):
+            operation_id = str.__str__(operation_id)
         if operation_id not in self._quarantined:
             raise KeyError(operation_id)
         if operation_id in self._draining:

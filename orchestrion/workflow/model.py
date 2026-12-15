@@ -8,9 +8,11 @@ from typing import Any, Dict, Mapping, Optional, Tuple, Union
 from urllib.parse import quote
 
 
-def _name(value: str, label: str) -> None:
-    if not isinstance(value, str) or not value.strip():
+def _name(value: str, label: str) -> str:
+    """Capture the text used for identity before SQLite can adapt a subclass."""
+    if not isinstance(value, str) or not str.strip(value):
         raise ValueError("{} must be a nonempty string".format(label))
+    return str.__str__(value)
 
 
 def _operation_id(run_id: str, node_id: str) -> str:
@@ -193,8 +195,8 @@ class Node:
     stop_timeout: Optional[float] = None
 
     def __post_init__(self) -> None:
-        _name(self.node_id, "node ID")
-        _name(self.action, "action name")
+        object.__setattr__(self, "node_id", _name(self.node_id, "node ID"))
+        object.__setattr__(self, "action", _name(self.action, "action name"))
         if not isinstance(self.inputs, Mapping):
             raise TypeError("node inputs must be a mapping")
         object.__setattr__(

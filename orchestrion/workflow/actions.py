@@ -309,9 +309,9 @@ class Action:
     version: Optional[str] = None
 
     def __post_init__(self) -> None:
-        _name(self.name, "action name")
+        object.__setattr__(self, "name", _name(self.name, "action name"))
         if self.version is not None:
-            _name(self.version, "action version")
+            object.__setattr__(self, "version", _name(self.version, "action version"))
         if not callable(self.handler) or not (
             inspect.iscoroutinefunction(self.handler)
             or inspect.iscoroutinefunction(getattr(self.handler, "__call__", None))

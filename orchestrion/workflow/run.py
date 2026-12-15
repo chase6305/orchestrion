@@ -120,7 +120,7 @@ class WorkflowRun:
 
     def operation_id(self, node_id: str) -> str:
         """Return the stable encoded ID used by adapters and reconciliation."""
-        _name(node_id, "node ID")
+        node_id = _name(node_id, "node ID")
         if node_id not in self._results:
             raise KeyError(node_id)
         return _operation_id(self.run_id, node_id)
@@ -146,7 +146,7 @@ class WorkflowRun:
     def explain(self, node_id: str) -> Dict[str, Any]:
         """Describe a node's current wait or unresolved stop without device I/O."""
         self._engine._check_loop()
-        _name(node_id, "node ID")
+        node_id = _name(node_id, "node ID")
         return explain_node(self, node_id)
 
     def events(self, after: int = 0) -> Tuple[WorkflowEvent, ...]:

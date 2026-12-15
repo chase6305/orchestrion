@@ -559,7 +559,7 @@ class SQLiteJournal:
     def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
         """Read a defensive JSON-compatible record without contacting devices."""
         self._check_open()
-        _name(run_id, "run ID")
+        run_id = _name(run_id, "run ID")
         try:
             records = self._read_runs(run_id)
             return records[0] if records else None
@@ -569,7 +569,7 @@ class SQLiteJournal:
     def events(self, run_id: str, *, after: int = 0) -> list:
         """Read bounded durable audit events; progress feedback stays in memory."""
         self._check_open()
-        _name(run_id, "run ID")
+        run_id = _name(run_id, "run ID")
         after = _history_offset(after, "after")
         try:
             return [
