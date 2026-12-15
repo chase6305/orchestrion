@@ -216,11 +216,16 @@ class Node:
         if inputs:
             inputs = _snapshot(inputs, references=True)
         object.__setattr__(self, "inputs", inputs)
-        if type(self.after) is not tuple or self.after:
+        if type(self.after) is not tuple:
             if isinstance(self.after, (str, bytes)):
                 raise TypeError("after must be a sequence of node IDs")
-            after = tuple(_name(dep, "dependency") for dep in self.after)
-            object.__setattr__(self, "after", after)
+            object.__setattr__(self, "after", tuple(self.after))
+        for dependency in self.after:
+            if _name(dependency, "dependency") is not dependency:
+                # Only SDK string subclasses need a new dependency tuple.
+                after = tuple(_name(dep, "dependency") for dep in self.after)
+                object.__setattr__(self, "after", after)
+                break
         if type(self.claims) is not tuple:
             object.__setattr__(self, "claims", tuple(self.claims))
         for claim in self.claims:
