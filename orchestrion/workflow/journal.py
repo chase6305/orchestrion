@@ -17,7 +17,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Union
 
-from .model import NodeResult, NodeStatus, RunStatus, _name, _positive_int
+from .model import (
+    NodeResult,
+    NodeStatus,
+    RunStatus,
+    _name,
+    _nonnegative_int,
+    _positive_int,
+)
 
 try:
     import sqlite3
@@ -64,9 +71,7 @@ def _has_reconciliation(timestamp: Any, evidence: Any) -> bool:
 
 def _history_offset(value: int, label: str) -> int:
     """Larger cursors and offsets already cover every generated SQLite row ID."""
-    if isinstance(value, bool) or not isinstance(value, int) or int.__int__(value) < 0:
-        raise ValueError(f"{label} must be a nonnegative integer")
-    return min(int.__int__(value), _MAX_ROWID)
+    return min(_nonnegative_int(value, label), _MAX_ROWID)
 
 
 def _wal_reset_fixed(version: tuple) -> bool:

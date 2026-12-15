@@ -23,6 +23,13 @@ def _positive_int(value: int, label: str) -> None:
         raise ValueError("{} must be a positive integer".format(label))
 
 
+def _nonnegative_int(value: int, label: str) -> int:
+    """Capture a primitive cursor or retention count before doing arithmetic."""
+    if isinstance(value, bool) or not isinstance(value, int) or int.__int__(value) < 0:
+        raise ValueError(f"{label} must be a nonnegative integer")
+    return int.__int__(value)
+
+
 def _timeout(value: Optional[float]) -> Optional[float]:
     """Capture a primitive budget before it reaches event-loop timer arithmetic."""
     if value is None:

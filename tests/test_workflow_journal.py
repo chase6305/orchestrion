@@ -14,6 +14,7 @@ import orchestrion.workflow.journal as journal_module
 from orchestrion.workflow import (
     Action,
     ExecutionUncertain,
+    FailurePolicy,
     JournalError,
     JournalInUse,
     Node,
@@ -24,6 +25,7 @@ from orchestrion.workflow import (
     SQLiteJournal,
     Workflow,
     WorkflowEngine,
+    WorkflowEvent,
 )
 
 
@@ -145,6 +147,63 @@ def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
                 assert journal.get_run(expected[1]["run_id"]) is not None
 
         asyncio.run(restart())
+
+
+@pytest.mark.parametrize("limit", [1, 3, 8, 1 << 64])
+def test_recovered_event_window_shares_its_cursor_with_reconciliations(tmp_path, limit):
+    path = tmp_path / "cell.db"
+    names = ("z", "a/b", "next", "end")
+
+    async def first():
+        async def lost(context, inputs):
+            raise ExecutionUncertain("lost response")
+
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [Action("lost", lost)], journal=journal
+            ) as engine:
+                workflow = Workflow(
+                    tuple(Node(name, "lost") for name in names),
+                    failure_policy=FailurePolicy.CONTINUE_INDEPENDENT,
+                )
+                run = engine.submit(workflow, idempotency_key="once")
+                assert (await run.wait(2)).status is RunStatus.NEEDS_ATTENTION
+
+    async def restart():
+        with SQLiteJournal(path) as journal:
+            with patch(
+                "orchestrion.workflow.run.WorkflowEvent", wraps=WorkflowEvent
+            ) as make:
+                async with WorkflowEngine(
+                    [], journal=journal, max_events_per_run=limit
+                ) as engine:
+                    run = engine.get_run_by_key("once")
+                    assert run.events(after=len(names)) == ()
+                    make.assert_not_called()
+                    assert run.events(after=len(names) - 1)[0].node_id == names[-1]
+                    assert make.call_count == 1
+                    expected = [(name, "recovered", None) for name in names]
+                    initial = run.events()
+                    assert initial == run.events()
+                    for name in reversed(names):
+                        engine.confirm_quiescent(run.operation_id(name), evidence=name)
+                        expected.append((name, "reconciled", {"evidence": name}))
+                        events = run.events()
+                        assert [
+                            (e.sequence, e.node_id, e.kind, e.detail) for e in events
+                        ] == [
+                            (i, *entry) for i, entry in enumerate(expected, 1)
+                        ][-limit:]
+                        events[-1].detail.clear()
+                        current = run.events()
+                        assert current[-1].detail == {"evidence": name}
+                        for cursor in range(len(expected) + 2):
+                            assert run.events(after=cursor) == tuple(
+                                e for e in current if e.sequence > cursor
+                            )
+
+    asyncio.run(first())
+    asyncio.run(restart())
 
 
 _CRASH_SCRIPT = """
@@ -820,6 +879,34 @@ def test_rolled_back_event_does_not_evict_a_committed_event(tmp_path):
     asyncio.run(scenario())
 
 
+def test_retention_counts_ignore_subclass_arithmetic(tmp_path):
+    class Count(int):
+        def __rsub__(self, other):
+            return other
+
+        def __lt__(self, other):
+            return False
+
+    async def scenario():
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                for key in ("first", "last"):
+                    run = engine.submit(
+                        Workflow((Node("read", "echo"),)), idempotency_key=key
+                    )
+                    await run.wait(2)
+                for read in (run.events, engine.prune_idempotency_keys):
+                    with pytest.raises(ValueError, match="nonnegative"):
+                        read(Count(-1))
+                assert engine.prune_idempotency_keys(Count(1)) == 1
+                assert engine.get_run_by_key("last") is run
+                assert journal.get_run(run.run_id)["idempotency_key"] == "last"
+
+    asyncio.run(scenario())
+
+
 def test_history_limits_beyond_sqlite_row_ids_preserve_reconciliation(tmp_path):
     async def lost(context, inputs):
         raise ExecutionUncertain("lost acknowledgement")
@@ -828,11 +915,13 @@ def test_history_limits_beyond_sqlite_row_ids_preserve_reconciliation(tmp_path):
         limit = 1 << 64
         with SQLiteJournal(tmp_path / "cell.db", max_events_per_run=limit) as journal:
             async with WorkflowEngine(
-                [Action("lost", lost)], journal=journal
+                [Action("lost", lost)], journal=journal, max_events_per_run=limit
             ) as engine:
                 run = engine.submit(Workflow((Node("n", "lost"),)))
                 assert (await run.wait(1)).status == RunStatus.NEEDS_ATTENTION
                 engine.confirm_quiescent(run.operation_id("n"), evidence="stopped")
+                assert run.events()[-1].kind == "reconciled"
+                assert run.events(after=limit) == ()
                 assert journal.events(run.run_id)[-1]["kind"] == "reconciled"
                 assert journal.events(run.run_id, after=limit) == []
                 assert journal.prune_completed_runs(limit) == 0

@@ -8,8 +8,8 @@
 - Trim SQLite audit history without scanning retained events on each append.
   Encode checkpoint data once for the operation and its audit event.
 - Add two partial indexes to version 1 journals and batch restart reads.
-  Release raw records as handles are restored. Protect unresolved operations
-  from pruning when lease or reconciliation data is missing.
+  Decode directly into results and build recovered events on demand. Protect
+  unresolved operations from pruning when lease or reconciliation data is missing.
 - Store workflow dependency counts and successor lists only where edges exist.
   Skip graph traversal allocation when leaf nodes complete.
 - Remove cancelled workflow nodes directly from dispatch and resource queues.

@@ -245,6 +245,10 @@ The first open of an older version 1 journal builds two partial indexes. Allow
 time for a one-time scan of the runs and nodes tables. The file stays at version
 1. Later restarts read retained runs and their nodes in two queries, preserving
 submission order for key pruning and node order for restored results.
+On restored handles, `run.events()` builds the requested `recovered` events
+from the terminal results. They share the timestamp of that run's recovery.
+Later reconciliation events continue the sequence and count toward the same
+in-memory limit.
 
 `journal.get_run(run_id)` reads results, tickets, claims and reconciliation
 evidence. `journal.events(run_id, after=0)` reads the audit history. The journal's

@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import inspect
+import sys
 import time
 import weakref
 from collections import OrderedDict, deque
@@ -41,6 +42,7 @@ from .model import (
     RunStatus,
     Workflow,
     _name,
+    _nonnegative_int,
     _positive_int,
     _run_status,
     _snapshot,
@@ -142,7 +144,8 @@ class WorkflowEngine:
         self._max_concurrency = int.__int__(max_concurrency)
         self._max_active_runs = int.__int__(max_active_runs)
         self._max_nodes = int.__int__(max_nodes_per_run)
-        self._max_events = int.__int__(max_events_per_run)
+        # deque(maxlen=...) accepts only platform-sized sequence lengths.
+        self._max_events = min(int.__int__(max_events_per_run), sys.maxsize)
         self._max_idempotency_keys = int.__int__(max_idempotency_keys)
         self._max_pending_feedback = int.__int__(max_pending_feedback_per_action)
         self._submissions: Dict[str, Tuple[str, WorkflowRun]] = {}
@@ -504,12 +507,7 @@ class WorkflowEngine:
         it is forgotten in memory; unkeyed audit records can be pruned separately.
         """
         self._check_loop()
-        if (
-            isinstance(keep_last, bool)
-            or not isinstance(keep_last, int)
-            or keep_last < 0
-        ):
-            raise ValueError("keep_last must be a nonnegative integer")
+        keep_last = _nonnegative_int(keep_last, "keep_last")
         if len(self._submissions) <= keep_last:
             return 0
         uncertain = {run.run_id for run, _ in self._quarantined.values()}

@@ -20,6 +20,7 @@ from .model import (
     Workflow,
     WorkflowEvent,
     _name,
+    _nonnegative_int,
     _operation_id,
     _snapshot,
     _timeout,
@@ -69,6 +70,7 @@ class WorkflowRun:
         }
         self._contexts: Dict[str, ActionContext] = {}
         self._events = deque(maxlen=engine._max_events)
+        self._recovered_at: Optional[float] = None
         self._sequence = 0
         self._cancelled = False
         self._failed_fast = False
@@ -97,15 +99,15 @@ class WorkflowRun:
         run._policy = FailurePolicy.FAIL_FAST
         run._results = {node.node_id: node for node in record.pop("nodes")}
         run._contexts = {}
-        run._events = deque(maxlen=engine._max_events)
+        # All recovered events describe the same snapshot. Keep its timestamp
+        # and sequence range until a reader asks for the retained tail.
+        run._events = None
+        run._recovered_at = time.time()
+        run._sequence = len(run._results)
         run._cancelled = run._failed_fast = False
         run._status = RunStatus(record["status"])
         run._done = engine._loop.create_future()
         run._done.set_result(None)
-        # Preserve cursor positions without constructing already evicted events.
-        run._sequence = max(0, len(run._results) - engine._max_events)
-        for node_id in islice(run._results, run._sequence, None):
-            run._emit(node_id, "recovered")
         return run
 
     @property
@@ -149,10 +151,14 @@ class WorkflowRun:
 
     def events(self, after: int = 0) -> Tuple[WorkflowEvent, ...]:
         """Read bounded history; a sequence gap indicates evicted events."""
-        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
-            raise ValueError("after must be a nonnegative integer")
+        after = _nonnegative_int(after, "after")
         if after >= self._sequence:
             return ()
+        recovered = ()
+        if self._recovered_at is not None:
+            recovered = self._recovered_events(after)
+        if self._events is None:
+            return recovered
         selected_events: Iterable[WorkflowEvent] = self._events
         if after >= self._events[0].sequence:
             # Sequences increase; stop the backward scan once the cursor is reached.
@@ -162,8 +168,28 @@ class WorkflowRun:
                     break
                 recent_events.append(event)
             selected_events = reversed(recent_events)
-        return tuple(
+        return recovered + tuple(
             replace(event, detail=_snapshot(event.detail)) for event in selected_events
+        )
+
+    def _recovered_events(self, after: int) -> Tuple[WorkflowEvent, ...]:
+        """Later reconciliations evict recovered events from the same window."""
+        total = len(self._results)
+        count = total - max(after, self._sequence - self._engine._max_events)
+        if count <= 0:
+            return ()
+        # A recent cursor in a wide run only needs the last few node IDs.
+        tail = list(islice(reversed(self._results.values()), count))
+        return tuple(
+            WorkflowEvent(
+                sequence,
+                self.run_id,
+                node.node_id,
+                "recovered",
+                node.status,
+                self._recovered_at,
+            )
+            for sequence, node in enumerate(reversed(tail), total - count + 1)
         )
 
     def cancel(self) -> bool:
@@ -192,6 +218,8 @@ class WorkflowRun:
 
     def _emit(self, node_id: str, kind: str, detail: Any = None) -> None:
         """Record JSON owned by the engine; public reads return isolated copies."""
+        if self._events is None:
+            self._events = deque(maxlen=self._engine._max_events)
         self._sequence += 1
         self._events.append(
             WorkflowEvent(
