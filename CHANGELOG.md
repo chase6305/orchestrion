@@ -60,6 +60,8 @@
   incomplete evictions. Encode checkpoint data once for both journal records.
 - Reuse repeated text when reading SQLite events. Copy retained results and
   in-memory events without revalidating the structure of each JSON tree.
+  Keep deep outputs and checkpoints readable across Python versions when
+  the local JSON decoder accepts their nesting.
 - Add two partial indexes to version 1 journals and batch restart reads.
   Reuse immutable resource claims across adjacent results while keeping
   reservations independent. Build recovered events on demand and protect

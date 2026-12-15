@@ -253,25 +253,72 @@ def _snapshot(
 
 
 def _copy_payload(value: Any) -> Any:
-    """Copy engine-owned JSON for readers without rebuilding a cycle tracker.
-
-    Only _snapshot and the journal decoder supply these trees. Keep scalar
-    validation for older journals that may contain a nonfinite number.
-    """
+    """Copy engine-owned JSON without invoking user-defined deepcopy hooks."""
     if value is None:
         return None
+    kind = type(value)
+    if kind is dict or kind is list:
+        if not value:
+            return value.copy()
+        try:
+            return _copy_tree(value)
+        except RecursionError:
+            # Release the recursive frames before trying a deeper journal tree.
+            pass
+        return _copy_deep_payload(value)
+    if kind is int or kind is str or kind is bool:
+        return value
+    if kind is float and math.isfinite(value):
+        return value
+    return _snapshot(value)
+
+
+def _copy_tree(value: Any) -> Any:
+    # Copy common leaves inline. An explicit loop uses one stack frame per
+    # list even on Python versions where comprehensions use another frame.
     if type(value) is dict:
         result = {}
         for key, child in value.items():
-            result[key] = _copy_payload(child)
+            if type(child) is int or type(child) is str:
+                result[key] = child
+            else:
+                result[key] = _copy_tree(child)
         return result
     if type(value) is list:
-        return [_copy_payload(child) for child in value]
-    if isinstance(value, (str, int)):
+        items = []
+        for child in value:
+            kind = type(child)
+            if kind is int or kind is str or (kind is float and math.isfinite(child)):
+                items.append(child)
+            else:
+                items.append(_copy_tree(child))
+        return items
+    if value is None or type(value) is bool:
         return value
     if type(value) is float and math.isfinite(value):
         return value
     return _snapshot(value)
+
+
+def _copy_deep_payload(value: Any) -> Any:
+    """Copy a JSON tree iteratively if its decoder allowed deeper nesting."""
+    result = value.copy()
+    stack = [(value, result)]
+    seen = {id(value)}
+    while stack:
+        source, target = stack.pop()
+        children = source.items() if type(source) is dict else enumerate(source)
+        for key, child in children:
+            if type(child) is dict or type(child) is list:
+                if id(child) in seen:
+                    # Journal trees never alias. Recheck bindings for cycles.
+                    return _snapshot(value)
+                seen.add(id(child))
+                target[key] = child.copy()
+                stack.append((child, target[key]))
+            else:
+                target[key] = _copy_payload(child)
+    return result
 
 
 class FailurePolicy(str, Enum):

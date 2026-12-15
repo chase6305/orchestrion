@@ -304,6 +304,46 @@ def test_audit_details_reject_nonfinite_numbers_and_keep_valid_json(tmp_path):
         assert json.dumps(detail, separators=(",", ":"), allow_nan=False) == valid
 
 
+@pytest.mark.parametrize("depth", [650, 2048])
+def test_deep_journal_data_can_be_copied_if_the_decoder_accepts_it(tmp_path, depth):
+    # An earlier writer may have had more stack space. In particular, list
+    # comprehensions consume an extra frame per level before Python 3.12.
+    payload = "[" * depth + '{"sample":[42]}' + "]" * depth
+
+    def leaf(value):
+        for _ in range(depth):
+            value = value[0]
+        return value["sample"]
+
+    async def recover(journal):
+        async with WorkflowEngine([], journal=journal) as engine:
+            run = engine.get_run_by_key("sensor")
+            first = (await run.wait(1)).nodes["read"]
+            leaf(first.output).clear()
+            assert leaf(first.checkpoint) == [42]
+            leaf(first.checkpoint).clear()
+            again = run.snapshot().nodes["read"]
+            assert leaf(again.output) == leaf(again.checkpoint) == [42]
+
+    with SQLiteJournal(tmp_path / "cell.db") as journal:
+        with journal._transaction() as db:
+            db.execute(
+                "INSERT INTO runs VALUES ('old','sensor','v1','succeeded',1,1,2)"
+            )
+            db.execute(
+                "INSERT INTO nodes(run_id,node_id,action,status,claims,output,checkpoint) "
+                "VALUES ('old','read','sample','succeeded','{}',?,?)",
+                (payload, payload),
+            )
+        try:
+            json.loads(payload)
+        except RecursionError:
+            with pytest.raises(JournalError, match="decoder nesting"):
+                asyncio.run(recover(journal))
+        else:
+            asyncio.run(recover(journal))
+
+
 def test_interrupted_queue_recovers_in_groups_without_losing_a_late_lease(tmp_path):
     path = tmp_path / "cell.db"
     resources = [Resource("arm")]
