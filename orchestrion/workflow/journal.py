@@ -127,6 +127,23 @@ def _read_json(value: Optional[str]) -> Any:
     return json.loads(value)
 
 
+def _unique_claims(pairs) -> dict:
+    """Reject ambiguous legacy claims before JSON can discard a reservation."""
+    claims = dict(pairs)
+    if len(claims) != len(pairs):
+        raise JournalError("durable operation has a duplicate resource claim")
+    return claims
+
+
+_CLAIM_DECODER = json.JSONDecoder(object_pairs_hook=_unique_claims)
+
+
+def _read_claims(value: str) -> dict:
+    if not isinstance(value, str):
+        raise JournalError("durable operation has invalid resource claims")
+    return {} if value == "{}" else _CLAIM_DECODER.decode(value)
+
+
 def _pending_nodes(run_id: str, compiled) -> Iterator[tuple]:
     """Reuse adjacent immutable action claims without retaining a graph cache."""
     previous, encoded = (), "{}"
@@ -585,7 +602,7 @@ class SQLiteJournal:
             # always get independent dictionaries, including adjacent copies.
             if node_factory is None or node["claims"] != encoded_claims:
                 encoded_claims = node["claims"]
-                decoded_claims = _read_json(encoded_claims)
+                decoded_claims = _read_claims(encoded_claims)
             node["claims"] = decoded_claims
             node["checkpoint"] = _read_json(node["checkpoint"])
             if node["lease_active"] not in (0, 1):

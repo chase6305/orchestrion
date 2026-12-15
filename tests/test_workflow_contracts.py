@@ -42,6 +42,43 @@ async def echo(context, inputs):
     return inputs
 
 
+def test_resource_and_dependency_identity_use_the_stored_text():
+    class SdkName(str):
+        def __hash__(self):
+            return hash((type(self), str.__str__(self)))
+
+        def __eq__(self, other):
+            return type(self) is type(other) and str.__eq__(self, other)
+
+    name = SdkName("arm")
+    with pytest.raises(ValueError, match="duplicate resource"):
+        WorkflowEngine([], [Resource("arm"), Resource(name)])
+    with pytest.raises(ValueError, match="duplicate resource claim"):
+        WorkflowEngine(
+            [Action("move", echo, (ResourceClaim(name), ResourceClaim("arm")))],
+            [Resource("arm")],
+        )
+    engine = WorkflowEngine(
+        [Action("move", echo, (ResourceClaim(name),))], [Resource(name, 2)]
+    )
+    workflow = Workflow(
+        (
+            Node(SdkName("read"), "move"),
+            Node(
+                "next",
+                "move",
+                inputs={"value": OutputRef(SdkName("read"))},
+                after=(SdkName("read"),),
+                claims=(ResourceClaim("arm", 2),),
+            ),
+        )
+    )
+    node = engine.validate(workflow)["nodes"][1]
+    assert node["claims"] == {"arm": 2}
+    assert node["after"] == ["read"]
+    assert node["inputs"]["value"]["$output"]["node_id"] == "read"
+
+
 def test_empty_node_inputs_are_isolated_and_iterable_fields_still_validate():
     inputs = {}
     claim = ResourceClaim("arm")

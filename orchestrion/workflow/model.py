@@ -52,7 +52,7 @@ class Resource:
     capacity: int = 1
 
     def __post_init__(self) -> None:
-        _name(self.name, "resource name")
+        object.__setattr__(self, "name", _name(self.name, "resource name"))
         _positive_int(self.capacity, "resource capacity")
         object.__setattr__(self, "capacity", int.__int__(self.capacity))
 
@@ -63,7 +63,7 @@ class ResourceClaim:
     units: int = 1
 
     def __post_init__(self) -> None:
-        _name(self.resource, "claimed resource")
+        object.__setattr__(self, "resource", _name(self.resource, "claimed resource"))
         _positive_int(self.units, "claim units")
         object.__setattr__(self, "units", int.__int__(self.units))
 
@@ -76,7 +76,7 @@ class OutputRef:
     path: Tuple[Union[str, int], ...] = ()
 
     def __post_init__(self) -> None:
-        _name(self.node_id, "output node ID")
+        object.__setattr__(self, "node_id", _name(self.node_id, "output node ID"))
         if isinstance(self.path, (str, bytes)):
             raise TypeError("output path must be a sequence of keys or indices")
         object.__setattr__(self, "path", tuple(self.path))
@@ -209,12 +209,11 @@ class Node:
         if inputs:
             inputs = _snapshot(inputs, references=True)
         object.__setattr__(self, "inputs", inputs)
-        if type(self.after) is not tuple:
+        if type(self.after) is not tuple or self.after:
             if isinstance(self.after, (str, bytes)):
                 raise TypeError("after must be a sequence of node IDs")
-            object.__setattr__(self, "after", tuple(self.after))
-        for dependency in self.after:
-            _name(dependency, "dependency")
+            after = tuple(_name(dep, "dependency") for dep in self.after)
+            object.__setattr__(self, "after", after)
         if type(self.claims) is not tuple:
             object.__setattr__(self, "claims", tuple(self.claims))
         for claim in self.claims:

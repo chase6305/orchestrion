@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Match resource names and node references by their stored text. Reject duplicate
+  names in a journal claim before they can hide occupied capacity on restart.
 - Recover interrupted nodes together by run and prior state, with one completion
   timestamp per group. Avoid retaining unkeyed queued results without leases.
 - Add opt-in SQLite `result_batch_size` for concurrent successes in one run.
