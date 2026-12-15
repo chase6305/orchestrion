@@ -159,9 +159,7 @@ def scheduler_snapshot(engine: "WorkflowEngine") -> Dict[str, Any]:
             "idempotency_keys": {
                 "retained": len(engine._submissions),
                 "limit": engine._max_idempotency_keys,
-                "prunable": sum(
-                    run._key_prunable for _, run in engine._submissions.values()
-                ),
+                "prunable": engine._prunable_key_count,
             },
         }
     )

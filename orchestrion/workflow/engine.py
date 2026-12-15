@@ -155,6 +155,8 @@ class WorkflowEngine:
         self._max_idempotency_keys = int.__int__(max_idempotency_keys)
         self._max_pending_feedback = int.__int__(max_pending_feedback_per_action)
         self._submissions: Dict[str, Tuple[str, WorkflowRun]] = {}
+        # Count each keyed run once until both completion and final confirmation.
+        self._protected_key_count = 0
         self._used = dict.fromkeys(self._resources, 0)
         self._leases: Dict[str, Tuple[ResourceClaim, ...]] = {}
         self._quarantined: Dict[str, Tuple[_PendingConfirmations, str]] = {}
@@ -462,6 +464,7 @@ class WorkflowEngine:
         self._idle.clear()
         if idempotency_key is not None:
             self._submissions[idempotency_key] = (fingerprint, run)
+            self._protected_key_count += 1
         try:
             for item in compiled:
                 if not item.dependencies:
@@ -511,6 +514,10 @@ class WorkflowEngine:
         retained = self._submissions.get(idempotency_key)
         return None if retained is None else retained[1]
 
+    @property
+    def _prunable_key_count(self) -> int:
+        return len(self._submissions) - self._protected_key_count
+
     def prune_idempotency_keys(self, keep_last: int = 1000) -> int:
         """Forget old settled submissions, explicitly allowing those keys to run again.
 
@@ -521,15 +528,16 @@ class WorkflowEngine:
         """
         self._check_loop()
         keep_last = _nonnegative_int(keep_last, "keep_last")
-        if len(self._submissions) <= keep_last:
+        count = self._prunable_key_count - keep_last
+        if count <= 0:
             return 0
-        removed = [
-            key for key, (_, run) in self._submissions.items() if run._key_prunable
-        ]
-        if keep_last:
-            del removed[-keep_last:]
-        if not removed:
-            return 0
+        # Skip protected runs in submission order. Leave the retained tail alone.
+        removed = []
+        for key, (_, run) in self._submissions.items():
+            if run._key_prunable:
+                removed.append(key)
+                if len(removed) == count:
+                    break
         self._record_journal("_prune_keys", removed, strict=True)
         # Releasing a handle can invoke cleanup that prunes or reuses another
         # key in this batch. Detach every entry before releasing any handle.
@@ -598,6 +606,8 @@ class WorkflowEngine:
         owner.remaining -= 1
         if not owner.remaining and run is not None:
             run._confirmations = None
+            if run.idempotency_key is not None and run.done:
+                self._protected_key_count -= 1
         self._release(operation_id)
         if run is not None:
             run._emit(node_id, "reconciled", {"evidence": evidence})
@@ -935,6 +945,8 @@ class WorkflowEngine:
             # its handle. Keep strong references when durable writes failed.
             run._confirmations.release_results()
         run._done.set_result(None)
+        if run.idempotency_key is not None and run._confirmations is None:
+            self._protected_key_count -= 1
         if not self._runs:
             self._idle.set()
 

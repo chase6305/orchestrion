@@ -664,6 +664,7 @@ def test_partial_key_pruning_keeps_all_keys_in_memory_and_on_disk(tmp_path):
                 )
                 with pytest.raises(JournalError, match="during key pruning"):
                     engine.prune_idempotency_keys(0)
+                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 2
                 for key in ("a", "b"):
                     run = engine.get_run_by_key(key)
                     assert journal.get_run(run.run_id)["idempotency_key"] == key

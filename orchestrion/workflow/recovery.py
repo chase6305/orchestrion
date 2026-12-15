@@ -107,6 +107,7 @@ def restore_journal(engine: "WorkflowEngine") -> None:
     journal._recover(interrupted)
     interrupted.clear()
     submissions, leases, quarantined = {}, {}, {}
+    protected_keys = 0
     while records:
         record = records.popleft()
         operations = record.get("leases", ())
@@ -114,6 +115,8 @@ def restore_journal(engine: "WorkflowEngine") -> None:
         if record["idempotency_key"] is not None:
             run = WorkflowRun._restore(engine, record)
             submissions[run.idempotency_key] = (record["fingerprint"], run)
+            if operations:
+                protected_keys += 1
         if not operations:
             continue
         owner = (
@@ -127,6 +130,7 @@ def restore_journal(engine: "WorkflowEngine") -> None:
             quarantined[operation_id] = (owner, node_id)
     # Publish the fully reconstructed ownership map as one event-loop turn.
     engine._submissions.update(submissions)
+    engine._protected_key_count = protected_keys
     engine._leases.update(leases)
     engine._quarantined.update(quarantined)
     engine._used.update(used)

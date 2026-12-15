@@ -922,9 +922,11 @@ def test_scheduler_start_failure_releases_idempotency_key_on_disk_and_in_memory(
                     finally:
                         loop.set_task_factory(original_factory)
                 assert engine.get_run_by_key("key") is None
+                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 0
                 assert not journal._load()
                 good = engine.submit(workflow, idempotency_key="key")
                 assert (await good.wait(1)).status == RunStatus.SUCCEEDED
+                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 1
 
     asyncio.run(scenario())
 

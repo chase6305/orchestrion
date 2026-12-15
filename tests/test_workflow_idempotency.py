@@ -18,6 +18,7 @@ from orchestrion.workflow import (
     RunStatus,
     Workflow,
     WorkflowEngine,
+    WorkflowRun,
 )
 
 
@@ -279,6 +280,56 @@ def test_pruning_preserves_active_and_each_unreconciled_operation():
     asyncio.run(scenario())
 
 
+def test_pruning_skips_protected_keys_and_stops_before_the_retained_tail(monkeypatch):
+    checked = []
+    eligible = WorkflowRun._key_prunable.fget
+
+    def inspect(run):
+        checked.append(run.idempotency_key)
+        return eligible(run)
+
+    async def scenario():
+        release = asyncio.Event()
+
+        async def lost(context, inputs):
+            raise ExecutionUncertain("lost reply")
+
+        async def hold(context, inputs):
+            await asyncio.wait_for(release.wait(), 2)
+
+        actions = [Action("lost", lost), Action("hold", hold), Action("echo", echo)]
+        mixed = Workflow(
+            (Node("a", "lost"), Node("b", "hold")), FailurePolicy.CONTINUE_INDEPENDENT
+        )
+        single = Workflow((Node("n", "echo"),))
+        async with WorkflowEngine(actions) as engine:
+            first = engine.submit(mixed, idempotency_key="first")
+            try:
+                for key in ("second", "third", "fourth"):
+                    await engine.submit(single, idempotency_key=key).wait(1)
+                monkeypatch.setattr(WorkflowRun, "_key_prunable", property(inspect))
+                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 3
+                assert engine.prune_idempotency_keys(3) == 0
+                assert checked == []
+                assert engine.prune_idempotency_keys(2) == 1
+                assert set(checked).isdisjoint({"third", "fourth"})
+                assert engine.get_run_by_key("second") is None
+                assert engine.get_run_by_key("first") is first
+                engine.confirm_quiescent(first.operation_id("a"), evidence="stopped")
+                # An early confirmation must not make an active key eligible.
+                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 2
+                assert engine.prune_idempotency_keys(2) == 0
+            finally:
+                release.set()
+            assert (await first.wait(1)).status is RunStatus.NEEDS_ATTENTION
+            assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 3
+            assert engine.prune_idempotency_keys(2) == 1
+            assert engine.get_run_by_key("first") is None
+            assert engine.get_run_by_key("third") is not None
+
+    asyncio.run(scenario())
+
+
 def test_explicit_pruning_releases_capacity_and_allows_intentional_key_reuse():
     async def scenario():
         calls = []
@@ -336,8 +387,10 @@ def test_failed_submission_does_not_reserve_a_key_or_exhaust_retention():
             finally:
                 loop.set_task_factory(factory)
             assert engine.get_run_by_key("key") is None
+            assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 0
             run = engine.submit(Workflow((Node("n", "echo"),)), idempotency_key="key")
             await run.wait(1)
+            assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 1
 
     asyncio.run(scenario())
 
@@ -395,6 +448,7 @@ def test_ready_queue_preparation_failure_releases_admission_and_allows_key_reuse
             snapshot = engine.scheduler_snapshot()
             assert snapshot["active_runs"] == 0
             assert snapshot["running_actions"] == 0
+            assert snapshot["idempotency_keys"]["prunable"] == 0
             for resource in snapshot["resources"].values():
                 assert resource["waiting"] == 0
                 assert resource["next_operation"] is None
