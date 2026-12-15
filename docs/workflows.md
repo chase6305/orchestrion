@@ -241,11 +241,12 @@ unreconciled runs are preserved. A key becomes eligible only after both run
 completion and the last required confirmation, in either order. The scheduler
 reports the eligible count without scanning completed history. Pruning walks
 submission order until it finds enough eligible keys to remove. It remembers
-protected keys it passed so repeated calls skip them. When one becomes
-eligible, the next search includes it and all newer keys in their original
-order. The engine detaches the entire batch before releasing
-old handles, so cleanup callbacks can safely reuse a removed key. Reusing
-a pruned key allows the command to execute again.
+protected keys it passed so repeated calls skip them. If all remaining
+keys are eligible, the engine can remove a batch without inspecting each
+handle. When a skipped key becomes eligible, the next search includes it
+and all newer keys in submission order. The engine detaches the entire
+batch before releasing old handles, so cleanup callbacks can safely reuse
+a removed key. Reusing a pruned key allows the command to execute again.
 
 For an unkeyed run, the engine keeps outstanding claims until confirmation.
 Once the complete result is durable, dropping the handle lets Python reclaim
@@ -348,8 +349,9 @@ Close and drain the engine before closing the journal.
 
 The first open of an older version 1 journal builds two partial indexes. Allow
 time for a one-time scan of the runs and nodes tables. The file stays at version 1.
-Later restarts read retained runs and their nodes in two queries, preserving
-submission order for key pruning and node order for restored results.
+Later restarts read retained runs and their nodes in at most two queries.
+The journal orders row IDs before fetching run headers and node payloads.
+This preserves submission order for key pruning and node order for results.
 When the selected run IDs fit SQLite's parameter limit, the node query
 reuses them directly. Larger histories repeat the indexed selection.
 Recovery validates each selected node before writing. For an unkeyed run,

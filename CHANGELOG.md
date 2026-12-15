@@ -2,72 +2,35 @@
 
 ## Unreleased
 
-- Protect SQLite commits from reentrant journal operations. Reject a lost
-  dispatch transaction before adapter entry and record callback cancellations
-  after the outer write.
-- Keep admission closed during SQLite recovery, including reentrant callbacks
-  and eager scheduling. Release journal ownership on context exit after a
-  cancelled recovery.
-- Respect keys claimed by a callback during workflow admission. Prevent
-  duplicate in-memory dispatch and SQLite key conflicts during run cleanup
-  and handle creation.
-- Capture dynamic output paths before admission and bind outputs directly
-  into the bounded input copy. Stop at the first oversized binding.
-- Collect distinct output sources while copying workflow inputs. Skip a
-  second byte count for unchanged literals and ignore ordering-only
-  dependencies when preparing input data.
-- Hash workflow submissions in small batches. Existing durable fingerprints
-  and nested workflow versions remain compatible.
-- Look up unkeyed history directly during SQLite pruning. Use the recovery
-  index to find unknown operations in wide workflows. Reuse selected IDs
-  to avoid checking old reconciliation evidence twice on restart.
-- Report the count of prunable workflow keys without walking completed runs.
-  Count a key once even when the final confirmation arrives inside its
-  completion callback. Skip previously checked protected keys and the
-  retained tail when pruning old keys.
-- Detach pruned submission keys together so handle cleanup can safely reuse a
-  key from the same batch, including after a durable commit.
-- Capture the current action of a workflow node subclass before checking its
-  schema, version and claims. Avoid copying bounded input trees twice while
-  preserving isolation from validators.
-- Reject invalid UTF-8 in durable identifiers and evidence before writing to
-  SQLite. Escape undecodable diagnostics so they cannot prevent a result commit.
-- Isolate templates retained by input validators before computing submission
-  fingerprints. Reject oversized rewrites before admitting any node.
-- Apply the input byte limit while copying bound outputs, so repeated references
-  can fail early without materializing the entire expanded payload.
-- Use plain SDK tickets, status labels and error text for remote confirmations
-  and journal records. Ignore custom string comparisons that could release the
-  wrong lease or treat an unknown outcome as a success.
-- Match resource names, references and JSON text across replay. Reject duplicate
-  JSON keys and nonfinite numbers before changing interrupted runs on restart.
-  Keep an operation unknown if JSON decoding would change its device ticket.
-- Recover interrupted nodes together by run and prior state, with one completion
-  timestamp per group. Keep only outstanding lease information in memory for
-  restored unkeyed runs. Allow completed unkeyed handles to be collected once
-  their results are durable, while preserving unresolved claims.
-- Add opt-in SQLite `result_batch_size` for concurrent successes in one run.
-  The default remains one. Larger batches can leave more operations requiring
-  reconciliation if the process exits before commit.
-- Block adapter entry after a journal write fails, including peers released by
-  the same dispatch commit before the engine's stop callback runs.
-- Preserve submission keys, operation identity and reconciliation evidence
-  when an SDK string subclass has a custom SQLite adapter. Block recovery and
-  preserve records with missing or unusable submission keys or fingerprints.
-- Commit the last SQLite node results and run outcome together. Keep confirmed
-  results when only the final run update fails. Prevent feedback cleanup from
-  cancelling an already terminal run or exposing an incomplete durable result.
-- Trim SQLite audit history without scanning retained events on each append.
-  Reuse counts across late checkpoints and reconciliations, and roll back
-  incomplete evictions. Encode checkpoint data once for both journal records.
-- Reuse repeated text when reading SQLite events. Copy retained results and
-  in-memory events without revalidating the structure of each JSON tree.
-  Keep deep outputs and checkpoints readable across Python versions when
-  the local JSON decoder accepts their nesting.
-- Add two partial indexes to version 1 journals and batch restart reads.
-  Reuse immutable resource claims across adjacent results while keeping
-  reservations independent. Build recovered events on demand and protect
-  unresolved operations with missing leases or reconciliation data from pruning.
+- Commit the final SQLite results and run outcome together. Keep confirmed
+  results when only the run update fails. Stop dispatch after a lost intent
+  or a failed write, including peers waiting on the same transaction.
+- Add `SQLiteJournal(path, result_batch_size=...)` to group successes per run.
+  The default stays at one. A crash before commit can leave more operations
+  `UNKNOWN` and holding resources when larger batches are enabled.
+- Add two partial indexes to v1 journals and restore retained runs in at most
+  two queries. Validate selected records and all claims before updating
+  interrupted work. Group updates by run and prior state, with one completion
+  timestamp per group. Construct recovered events on demand.
+- Release unkeyed results after a successful commit when callers drop their
+  handles. Keep outstanding leases until confirmation. Read results and
+  checkpoints through `journal.get_run(run_id)`.
+- Trim audit events without recounting the retained history on every append.
+  Preserve unresolved operations during pruning. Skip previously checked
+  protected keys and detach all removed keys before releasing their handles.
+- Reject reentrant SQLite writes and block submission until recovery finishes.
+  Defer cancellation records until the current commit. Preserve keys claimed
+  by callbacks during admission and count each completed key once. Settle
+  accepted follow-up runs if their scheduler cannot start.
+- Preserve SDK identifiers, resource claims, outcomes and ticket text across
+  replay. Reject invalid UTF-8 identifiers, ambiguous JSON fields, nonfinite
+  numbers and inconsistent durable identities. Escape undecodable diagnostics.
+- Capture action bindings at registration and use the same checked workflow
+  for fingerprinting and dispatch. Compile fixed `workflow_action()` plans
+  once at construction. Rebuild the action to refresh custom template hooks.
+- Bind references while copying inputs, stop at the byte limit and isolate
+  schema edits. Encode wide inputs in smaller groups while preserving v1
+  fingerprints. Keep deep replayed results readable across Python versions.
 - Store workflow dependency counts and successor lists only where edges exist.
   Skip graph traversal allocation when leaf nodes complete.
 - Remove cancelled workflow nodes directly from dispatch and resource queues.
