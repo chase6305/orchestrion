@@ -79,8 +79,11 @@ full validation immediately before dispatch. Output violations fail the producer
 with `ActionOutputError` and skip its dependants; retained JSON remains available
 for diagnosis. Optional or dynamic data still requires runtime validation.
 
-If a custom schema rewrites an input binding, compilation derives dependencies
-from the final template and checks source nodes, paths and cycles before admission.
+If a custom schema rewrites an input binding, compilation captures the final
+template and rechecks the input limit, source nodes, paths and cycles before
+admission. The submission fingerprint and dispatch use the same captured
+bindings. Editing a dictionary retained by the schema after submission cannot
+change the admitted command.
 
 JSON field names and `OutputRef` paths use plain strings and nonnegative integer
 indices. The engine treats a UTF-16 surrogate pair in a field or resource name

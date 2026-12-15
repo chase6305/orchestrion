@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Isolate templates retained by input validators before computing submission
+  fingerprints. Reject oversized rewrites before admitting any node.
 - Apply the input byte limit while copying bound outputs, so repeated references
   can fail early without materializing the entire expanded payload.
 - Use plain SDK ticket and error text for remote confirmations and journal

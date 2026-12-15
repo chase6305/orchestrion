@@ -66,6 +66,15 @@ def check_claims(
             raise ValueError("claim exceeds capacity: " + claim.resource)
 
 
+def _capture_node(
+    node: Node, inputs: Mapping[str, Any], limit: Optional[int]
+) -> Node:
+    """Detach mutable inputs, checking the budget before Node copies them."""
+    if limit is not None:
+        inputs = _snapshot(inputs, references=True, max_bytes=limit)
+    return replace(node, inputs=inputs)
+
+
 def compile_workflow(
     workflow: Workflow,
     actions: Mapping[str, Action],
@@ -78,24 +87,16 @@ def compile_workflow(
         raise TypeError("expected a Workflow")
     if len(workflow.nodes) > max_nodes:
         raise ValueError("workflow exceeds max_nodes_per_run")
-    nodes: Dict[str, CompiledNode] = {}
-    stable_references: Dict[str, Tuple[OutputRef, ...]] = {}
-    for original in workflow.nodes:
-        # Re-snapshot even frozen definitions: nested dictionaries are mutable.
-        node = replace(original)
-        if max_input_bytes is not None:
-            _snapshot(node.inputs, references=True, max_bytes=max_input_bytes)
-        if node.node_id in nodes:
+    # Drain templates in order so large graphs never need two full sets of
+    # schema inputs. The output schemas also index forward dependencies.
+    definitions = deque()
+    output_schemas = {}
+    for node in workflow.nodes:
+        if node.node_id in output_schemas:
             raise ValueError("duplicate node ID: " + node.node_id)
         if node.action not in actions:
             raise ValueError("unknown action: " + node.action)
         action = actions[node.action]
-        references = tuple(_output_references(node.inputs))
-        dependencies = tuple(
-            dict.fromkeys(
-                (*node.after, *(reference.node_id for reference in references))
-            )
-        )
         # Registered action claims are immutable and already normalized. Only
         # node-level overrides require merging and allocating new claim objects.
         claims = (
@@ -103,48 +104,46 @@ def compile_workflow(
         )
         check_claims(claims, resources)
         schema = action.input_schema
-        if schema is not None:
-            if references:
-                schema.validate_template(node.inputs, is_deferred=_is_output_reference)
+        template = None
+        if schema is None:
+            node = _capture_node(node, node.inputs, max_input_bytes)
+        else:
+            template = _snapshot(node.inputs, references=True, max_bytes=max_input_bytes)
+            if next(_output_references(template), None) is not None:
+                schema.validate_template(template, is_deferred=_is_output_reference)
             else:
-                schema.validate(dict(node.inputs))
-        elif references:
-            # With no schema hook, the owned input snapshot cannot change during
-            # validation. Reuse the references instead of walking its JSON twice.
-            stable_references[node.node_id] = references
-        nodes[node.node_id] = CompiledNode(node, dependencies, claims, action.version)
+                schema.validate(dict(template))
+        definitions.append((node, claims, template, action.version))
+        output_schemas[node.node_id] = action.output_schema
 
+    nodes: Dict[str, CompiledNode] = {}
     successors = defaultdict(list)
     indegree = {}
     ready = deque()
-    for node_id, compiled in nodes.items():
-        if actions[compiled.node.action].input_schema is None:
-            references = stable_references.get(node_id, ())
-        else:
-            # Validators can rewrite bindings, including in an earlier template.
-            # Compile dependencies and paths from the final owned inputs.
-            references = tuple(_output_references(compiled.node.inputs))
+    while definitions:
+        node, claims, template, version = definitions.popleft()
+        node_id = node.node_id
+        # A schema can rewrite earlier bindings or retain the dictionary.
+        # Capture the final template before deriving paths and dependencies.
+        if template is not None:
+            node = _capture_node(node, template, max_input_bytes)
+        references = tuple(_output_references(node.inputs)) if node.inputs else ()
+        dependencies = node.after
+        if references or len(dependencies) > 1:
             dependencies = tuple(
-                dict.fromkeys(
-                    (
-                        *compiled.node.after,
-                        *(reference.node_id for reference in references),
-                    )
-                )
+                dict.fromkeys((*dependencies, *(ref.node_id for ref in references)))
             )
-            if dependencies != compiled.dependencies:
-                compiled = replace(compiled, dependencies=dependencies)
-                nodes[node_id] = compiled
-        if compiled.dependencies:
-            indegree[node_id] = len(compiled.dependencies)
+        nodes[node_id] = CompiledNode(node, dependencies, claims, version)
+        if dependencies:
+            indegree[node_id] = len(dependencies)
         else:
             ready.append(node_id)
-        for dependency in compiled.dependencies:
-            if dependency not in nodes:
+        for dependency in dependencies:
+            if dependency not in output_schemas:
                 raise ValueError("unknown dependency: " + dependency)
             successors[dependency].append(node_id)
         for reference in references:
-            schema = actions[nodes[reference.node_id].node.action].output_schema
+            schema = output_schemas[reference.node_id]
             if schema is not None:
                 try:
                     schema.validate_path(reference.path)

@@ -219,6 +219,83 @@ def test_repeated_bindings_have_independent_copies_and_a_shared_byte_limit():
         assert bound["samples"][1] == source["values"][0] == {"sample": "x" * 80}
 
 
+@pytest.mark.parametrize("with_reference", [False, True])
+def test_schema_cannot_change_an_admitted_command_or_its_replay(
+    tmp_path, with_reference
+):
+    retained, calls = [], []
+
+    class InspectingSchema(RequestSchema):
+        def validate_template(self, values, *, is_deferred):
+            retained.append(values)
+
+        def validate(self, values):
+            retained.append(values)
+            return super().validate(values)
+
+    async def record(context, inputs):
+        calls.append(context.node_id)
+        return inputs
+
+    async def scenario():
+        inputs = {"config": {"gain": 1}}
+        expected = {"config": {"gain": 1}}
+        if with_reference:
+            inputs["sample"] = OutputRef("read", ("x",))
+            expected["sample"] = 42
+        actions = [
+            Action("read", record),
+            Action("use", record, input_schema=InspectingSchema({}, allow_extra=True)),
+        ]
+        workflow = Workflow(
+            (
+                Node("read", "read", {"x": 42, "y": 127}),
+                Node("use", "use", inputs, after=("read",)),
+            )
+        )
+        for attempt in range(2):
+            with SQLiteJournal(tmp_path / "cell.db") as journal:
+                async with WorkflowEngine(actions, journal=journal) as engine:
+                    run = engine.submit(workflow, idempotency_key="stable")
+                    if not attempt:
+                        retained[0]["config"]["gain"] = 999
+                        if with_reference:
+                            retained[0]["sample"] = OutputRef("read", ("y",))
+                    result = await run.wait(1)
+                    assert result.nodes["use"].output == expected
+                    assert calls == ["read", "use"]
+
+    asyncio.run(scenario())
+
+
+def test_schema_expansion_is_rejected_before_admission(tmp_path):
+    class ExpandingSchema(RequestSchema):
+        def validate_template(self, values, *, is_deferred):
+            values["extra"] = "x" * 500
+
+    async def scenario():
+        calls = []
+
+        async def record(context, inputs):
+            calls.append(context.node_id)
+
+        action = Action("record", record, input_schema=ExpandingSchema({}))
+        workflow = Workflow(
+            (Node("a", "record"), Node("b", "record", {"ref": OutputRef("a")}))
+        )
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [action], journal=journal, max_input_bytes_per_node=100
+            ) as engine:
+                with pytest.raises(PayloadLimitError):
+                    engine.submit(workflow, idempotency_key="key")
+                assert engine.get_run_by_key("key") is None
+                assert journal._load() == []
+                assert calls == []
+
+    asyncio.run(scenario())
+
+
 def test_large_literal_is_rejected_before_io_and_does_not_reserve_key(tmp_path):
     calls = []
 
