@@ -3,7 +3,7 @@
 from typing import TYPE_CHECKING
 
 from .compiler import check_claims
-from .journal import JournalError, _run_status
+from .journal import JournalError, _has_reconciliation, _run_status
 from .model import NodeStatus, ResourceClaim, RunStatus
 from .run import WorkflowRun
 
@@ -26,10 +26,8 @@ def restore_journal(engine: "WorkflowEngine") -> None:
                 and not node["lease_active"]
             ):
                 raise JournalError("dispatched durable operation is missing its lease")
-            reconciled = (
-                node["reconciled_at"] is not None
-                and isinstance(node["reconciliation_evidence"], str)
-                and bool(node["reconciliation_evidence"].strip())
+            reconciled = _has_reconciliation(
+                node["reconciled_at"], node["reconciliation_evidence"]
             )
             if (
                 status == NodeStatus.UNKNOWN

@@ -83,6 +83,62 @@ def test_completed_submission_replays_across_restart_and_prunes_durably(tmp_path
         assert journal._load() == []
 
 
+def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
+    path = tmp_path / "cell.db"
+
+    async def create():
+        async def checkpoint(context, inputs):
+            context.checkpoint({"ticket": context.operation_id})
+            return inputs
+
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [Action("read", checkpoint)], journal=journal
+            ) as engine:
+                expected = []
+                for key in ("z", None, "a", "m"):
+                    run = engine.submit(
+                        Workflow(
+                            (
+                                Node("a", "read", after=("z",)),
+                                Node("z", "read", {"key": key}),
+                            )
+                        ),
+                        idempotency_key=key,
+                    )
+                    assert (await run.wait(2)).status == RunStatus.SUCCEEDED
+                    if key is not None:
+                        expected.append(journal.get_run(run.run_id))
+                return expected
+
+    expected = asyncio.run(create())
+    # Simulate a version 1 file created before the recovery indexes existed.
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX recovery_runs")
+        db.execute("DROP INDEX recovery_nodes")
+    db.close()
+    with SQLiteJournal(path) as journal:
+        assert journal._db.execute("PRAGMA user_version").fetchone()[0] == 1
+        queries = []
+        journal._db.set_trace_callback(queries.append)
+        try:
+            assert journal._load() == expected
+        finally:
+            journal._db.set_trace_callback(None)
+        assert len(queries) <= 2
+
+        async def restart():
+            async with WorkflowEngine([], journal=journal) as engine:
+                assert engine.prune_idempotency_keys(1) == 2
+                newest = engine.get_run_by_key("m").snapshot()
+                assert list(newest.nodes) == ["z", "a"]
+                assert newest.nodes["z"].output == {"key": "m"}
+                assert journal.prune_completed_runs(1) == 2
+                assert journal.get_run(expected[1]["run_id"]) is not None
+
+        asyncio.run(restart())
+
+
 _CRASH_SCRIPT = """
 import asyncio, json, os, sys
 from orchestrion.workflow import (
@@ -1246,6 +1302,17 @@ def test_fault_mid_graph_stop_rolls_back_entire_durable_transition(tmp_path, sto
         ("UPDATE nodes SET status='running', lease_active=0", "missing its lease"),
         ("UPDATE nodes SET lease_active=0", "no reconciliation evidence"),
         (
+            "UPDATE nodes SET lease_active=0, reconciled_at=1, "
+            "reconciliation_evidence=char(9,8194,13)",
+            "no reconciliation evidence",
+        ),
+        ("DELETE FROM nodes", "missing operation records"),
+        ("DELETE FROM runs", "operation is missing its run"),
+        (
+            "UPDATE nodes SET status='succeeded', lease_active=0",
+            "outcome disagrees",
+        ),
+        (
             "UPDATE nodes SET reconciled_at=1, reconciliation_evidence='idle'",
             "inconsistent operation",
         ),
@@ -1278,11 +1345,14 @@ def test_inconsistent_recovery_records_are_rejected_before_database_changes(
 
     asyncio.run(first())
     with sqlite3.connect(path) as db:
+        # Allow simulating an orphaned operation on foreign-key-enabled builds.
+        db.execute("PRAGMA foreign_keys=OFF")
         db.execute(corruption)
         if "status='running'" in corruption:
             db.execute("UPDATE runs SET status='running', finished_at=NULL")
+    db.close()
     with SQLiteJournal(path) as journal:
-        before = journal._load()
+        before = list(journal._db.iterdump())
 
         async def restart():
             engine = WorkflowEngine([], [Resource("arm")], journal=journal)
@@ -1293,4 +1363,5 @@ def test_inconsistent_recovery_records_are_rejected_before_database_changes(
             assert engine.resource_snapshot()["recovery_pending"]
 
         asyncio.run(restart())
-        assert journal._load() == before
+        assert journal.prune_completed_runs(0) == 0
+        assert list(journal._db.iterdump()) == before

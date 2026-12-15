@@ -28,6 +28,35 @@ except ImportError:
 _APPLICATION_ID = 0x4F524348
 _VERSION = 1
 
+# Keep Python functions out of the on-disk indexes so existing v1 writers can
+# still use the database. Recovery and pruning share the same protected IDs.
+_RETAINED_RUN = "idempotency_key IS NOT NULL OR finished_at IS NULL"
+_TRACKED_RUN = f"{_RETAINED_RUN} OR status='needs_attention'"
+_TRACKED_NODE = "lease_active<>0 OR status IN ('running','cancelling','unknown')"
+# A needs_attention header alone is sufficient to detect missing operations,
+# even when the last unknown node (and hence its lease) is gone.
+_RECOVERY_IDS = f"""
+    SELECT run_id FROM runs
+    WHERE ({_TRACKED_RUN}) AND (
+        {_RETAINED_RUN}
+        OR node_count<>(SELECT count(*) FROM nodes WHERE nodes.run_id=runs.run_id)
+        OR NOT EXISTS (
+            SELECT 1 FROM nodes WHERE nodes.run_id=runs.run_id AND status='unknown'
+        )
+    )
+    UNION ALL
+    SELECT run_id FROM nodes
+    WHERE ({_TRACKED_NODE}) AND (
+        lease_active<>0 OR status<>'unknown'
+        OR NOT has_reconciliation(reconciled_at, reconciliation_evidence)
+    )
+"""
+
+
+def _has_reconciliation(timestamp: Any, evidence: Any) -> bool:
+    """Use the same Unicode whitespace rules as confirm_quiescent()."""
+    return timestamp is not None and isinstance(evidence, str) and bool(evidence.strip())
+
 
 def _wal_reset_fixed(version: tuple) -> bool:
     """SQLite's 2026 WAL-reset fix, including its documented backport branches.
@@ -125,6 +154,7 @@ class SQLiteJournal:
                 ) from exc
             self._db = sqlite3.connect(self.path, **connection_options)
             self._db.row_factory = sqlite3.Row
+            self._db.create_function("has_reconciliation", 2, _has_reconciliation)
             # Initialize rollback-mode databases atomically before changing mode;
             # an unrelated database must be rejected without changing its header.
             self._db.execute("PRAGMA synchronous=EXTRA")
@@ -139,6 +169,17 @@ class SQLiteJournal:
             self.synchronous = self._db.execute("PRAGMA synchronous").fetchone()[0]
             if self.synchronous != (2 if mode == "wal" else 3):
                 raise JournalError("SQLite cannot enable durable synchronization")
+            # Version 1 journals can acquire these indexes without rewriting
+            # their data. Install them only after verifying ownership and mode.
+            with self._transaction() as db:
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS recovery_runs ON runs(run_id) "
+                    f"WHERE {_TRACKED_RUN}"
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS recovery_nodes ON nodes(run_id) "
+                    f"WHERE {_TRACKED_NODE}"
+                )
         except (OSError, sqlite3.Error, JournalError) as exc:
             if self._db is not None:
                 self._db.close()
@@ -384,18 +425,47 @@ class SQLiteJournal:
         """Load keyed history and all unfinished/unreconciled device work."""
         self._check_open()
         try:
-            ids = self._db.execute(
-                "SELECT run_id FROM runs WHERE idempotency_key IS NOT NULL "
-                "OR finished_at IS NULL OR EXISTS ("
-                "SELECT 1 FROM nodes WHERE nodes.run_id=runs.run_id AND ("
-                "lease_active=1 OR status IN ('running','cancelling') OR "
-                "(status='unknown' AND (reconciled_at IS NULL OR "
-                "reconciliation_evidence IS NULL OR trim(reconciliation_evidence)='')))) "
-                "ORDER BY rowid"
-            ).fetchall()
-            return [self.get_run(row[0]) for row in ids]
-        except sqlite3.Error as exc:
+            return self._read_runs()
+        except (sqlite3.Error, ValueError) as exc:
             raise JournalError("cannot load journal") from exc
+
+    def _read_runs(self, run_id: Optional[str] = None) -> list:
+        """Read headers and nodes in insertion order with two indexed queries."""
+        if run_id is None:
+            predicate, params = f"run_id IN ({_RECOVERY_IDS})", ()
+        else:
+            predicate, params = "run_id=?", (run_id,)
+        records = {}
+        for row in self._db.execute(
+            f"SELECT * FROM runs WHERE {predicate} ORDER BY rowid", params
+        ):
+            _name(row["run_id"], "run ID")
+            records[row["run_id"]] = dict(row, nodes=[])
+        if not records and run_id is not None:
+            return []
+        # Sort only integer row IDs, not potentially large output/checkpoint
+        # payloads. Node IDs need not be in lexical order within a workflow.
+        for row in self._db.execute(
+            "SELECT * FROM nodes WHERE rowid IN ("
+            f"SELECT rowid FROM nodes WHERE {predicate}) ORDER BY rowid",
+            params,
+        ):
+            node = dict(zip(row.keys(), row))
+            if node["run_id"] not in records:
+                raise JournalError("durable operation is missing its run")
+            node["output"] = json.loads(node["output"]) if node["output"] else None
+            node["claims"] = json.loads(node["claims"])
+            node["checkpoint"] = (
+                json.loads(node["checkpoint"]) if node["checkpoint"] else None
+            )
+            node["lease_active"] = bool(node["lease_active"])
+            records[node["run_id"]]["nodes"].append(node)
+        for run_id, record in records.items():
+            if len(record["nodes"]) != record["node_count"]:
+                raise JournalError(
+                    "durable run has missing operation records: " + run_id
+                )
+        return list(records.values())
 
     def _recover(self, records: list) -> None:
         """Commit conservative recovery after the engine validates all leases."""
@@ -443,29 +513,8 @@ class SQLiteJournal:
         self._check_open()
         _name(run_id, "run ID")
         try:
-            row = self._db.execute(
-                "SELECT * FROM runs WHERE run_id=?", (run_id,)
-            ).fetchone()
-            if row is None:
-                return None
-            record = dict(row)
-            record["nodes"] = []
-            for row in self._db.execute(
-                "SELECT * FROM nodes WHERE run_id=? ORDER BY rowid", (run_id,)
-            ):
-                node = dict(row)
-                node["output"] = json.loads(node["output"]) if node["output"] else None
-                node["claims"] = json.loads(node["claims"])
-                node["checkpoint"] = (
-                    json.loads(node["checkpoint"]) if node["checkpoint"] else None
-                )
-                node["lease_active"] = bool(node["lease_active"])
-                record["nodes"].append(node)
-            if len(record["nodes"]) != record["node_count"]:
-                raise JournalError(
-                    "durable run has missing operation records: " + run_id
-                )
-            return record
+            records = self._read_runs(run_id)
+            return records[0] if records else None
         except (sqlite3.Error, ValueError) as exc:
             raise JournalError("cannot read run: " + run_id) from exc
 
@@ -497,10 +546,9 @@ class SQLiteJournal:
             raise ValueError("keep_last must be a nonnegative integer")
         with self._transaction() as db:
             cursor = db.execute(
-                "DELETE FROM runs WHERE run_id IN ("
-                "SELECT run_id FROM runs WHERE finished_at IS NOT NULL "
-                "AND idempotency_key IS NULL AND NOT EXISTS ("
-                "SELECT 1 FROM nodes WHERE nodes.run_id=runs.run_id AND lease_active=1) "
+                "DELETE FROM runs WHERE rowid IN ("
+                "SELECT rowid FROM runs WHERE idempotency_key IS NULL "
+                f"AND finished_at IS NOT NULL AND run_id NOT IN ({_RECOVERY_IDS}) "
                 "ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
                 (keep_last,),
             )
