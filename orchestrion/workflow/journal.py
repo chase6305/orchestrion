@@ -60,7 +60,11 @@ class _RecoveryUpdate:
 
 # Keep Python functions out of the on-disk indexes so existing v1 writers can
 # still use the database. Recovery and pruning share the same protected IDs.
-_RETAINED_RUN = "idempotency_key IS NOT NULL OR finished_at IS NULL"
+# Older SDK adapters could store NULL for a real key. A surviving fingerprint
+# must protect the record from pruning and bring it into recovery.
+_RETAINED_RUN = (
+    "idempotency_key IS NOT NULL OR fingerprint IS NOT NULL OR finished_at IS NULL"
+)
 _TRACKED_RUN = f"{_RETAINED_RUN} OR status='needs_attention'"
 _TRACKED_NODE = "lease_active<>0 OR status IN ('running','cancelling','unknown')"
 # A needs_attention header alone is sufficient to detect missing operations,
@@ -319,13 +323,23 @@ class SQLiteJournal:
 
     def _ensure_recovery_indexes(self) -> None:
         """Upgrade v1 journals once, after verifying ownership and mode."""
-        count = self._db.execute(
-            "SELECT count(*) FROM sqlite_master WHERE type='index' "
-            "AND name IN ('recovery_runs', 'recovery_nodes')"
-        ).fetchone()[0]
-        if count == 2:
+        indexes = dict(
+            self._db.execute(
+                "SELECT name,sql FROM sqlite_master WHERE type='index' "
+                "AND name IN ('recovery_runs', 'recovery_nodes')"
+            )
+        )
+        # Replace only our earlier definition, which omitted orphaned fingerprints.
+        stale = indexes.get("recovery_runs") == (
+            "CREATE INDEX recovery_runs ON runs(run_id) WHERE "
+            "idempotency_key IS NOT NULL OR finished_at IS NULL "
+            "OR status='needs_attention'"
+        )
+        if len(indexes) == 2 and not stale:
             return
         with self._transaction() as db:
+            if stale:
+                db.execute("DROP INDEX recovery_runs")
             self._create_recovery_indexes(db)
 
     @property
@@ -578,10 +592,21 @@ class SQLiteJournal:
                 raise JournalError("durable operation is missing its run")
             _name(row["run_id"], "run ID")
             record = dict(row, nodes=[])
-            # Only keyed recovery needs a replayable handle. Public get_run()
-            # still returns every node, including those without a key.
-            if node_factory is not None and record["idempotency_key"] is None:
-                record["status_counts"] = Counter()
+            if node_factory is not None:
+                key, fingerprint = record["idempotency_key"], record["fingerprint"]
+                if key is None and fingerprint is None:
+                    # Unkeyed recovery needs counts. Public get_run() still
+                    # returns all results, including records needing inspection.
+                    record["status_counts"] = Counter()
+                elif not (
+                    isinstance(key, str)
+                    and key.strip()
+                    and isinstance(fingerprint, str)
+                    and fingerprint.strip()
+                ):
+                    raise JournalError(
+                        "invalid durable submission identity for run " + record["run_id"]
+                    )
             records[row["run_id"]] = record
         if not records:
             return []

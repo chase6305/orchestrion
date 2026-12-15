@@ -559,6 +559,54 @@ def test_partial_key_pruning_keeps_all_keys_in_memory_and_on_disk(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "idempotency_key=NULL",
+        "idempotency_key='  '",
+        "idempotency_key=X'6F6E6365'",
+        "fingerprint=NULL",
+    ],
+)
+def test_invalid_durable_key_blocks_replay_and_pruning(tmp_path, change):
+    path = tmp_path / "cell.db"
+    calls = []
+
+    async def record(context, inputs):
+        calls.append(context.run_id)
+
+    async def scenario():
+        graph = Workflow((Node("once", "record"),))
+        actions = [Action("record", record)]
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(actions, journal=journal) as engine:
+                run = engine.submit(graph, idempotency_key="once")
+                await run.wait(2)
+            # Simulate an earlier writer whose adapter stored an unusable key.
+            journal._db.execute("UPDATE runs SET " + change)
+            journal._db.execute("DROP INDEX recovery_runs")
+            journal._db.execute(
+                "CREATE INDEX recovery_runs ON runs(run_id) WHERE "
+                "idempotency_key IS NOT NULL OR finished_at IS NULL "
+                "OR status='needs_attention'"
+            )
+
+        with SQLiteJournal(path) as journal:
+            index = journal._db.execute(
+                "SELECT sql FROM sqlite_master WHERE name='recovery_runs'"
+            ).fetchone()[0]
+            assert "fingerprint IS NOT NULL" in index
+            assert journal.prune_completed_runs(0) == 0
+            assert journal.get_run(run.run_id)["status"] == "succeeded"
+            engine = WorkflowEngine(actions, journal=journal)
+            with pytest.raises(JournalError, match="submission identity.*" + run.run_id):
+                engine.submit(graph, idempotency_key="once")
+            assert engine.resource_snapshot()["recovery_pending"]
+            assert calls == [run.run_id]
+
+    asyncio.run(scenario())
+
+
 def test_sqlite_adapters_cannot_rewrite_operation_identity_or_evidence(tmp_path):
     path = tmp_path / "cell.db"
     calls = []

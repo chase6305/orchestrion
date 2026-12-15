@@ -210,9 +210,13 @@ participate in submission identity; handler implementations are not hashed.
 The engine uses the underlying text of string subclasses for submission keys,
 node IDs and references, resource names, action names and versions, and
 reconciliation evidence. A custom SQLite adapter on a subclass can no longer
-change these values on disk. If an older writer applied such a conversion,
-verify the stored key before retrying the original submission. The journal
-cannot infer its previous spelling.
+change these values on disk.
+
+The submission key and fingerprint must either both be absent or both be
+nonblank text. An invalid pair blocks recovery and remains protected from
+pruning. Use the run ID in the error to inspect `journal.get_run(run_id)`.
+If an older adapter converted a key to a different valid string, verify the
+stored key before retrying. The journal cannot infer its original spelling.
 Recovery rejects duplicate resource names in stored claims because choosing
 one of the conflicting quantities could undercount occupied capacity.
 
