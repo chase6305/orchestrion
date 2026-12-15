@@ -263,6 +263,17 @@ class RunStatus(str, Enum):
     NEEDS_ATTENTION = "needs_attention"
 
 
+def _run_status(statuses: set[NodeStatus]) -> RunStatus:
+    """Use the same terminal outcome for live completion and journal recovery."""
+    if NodeStatus.UNKNOWN in statuses:
+        return RunStatus.NEEDS_ATTENTION
+    if NodeStatus.FAILED in statuses or NodeStatus.TIMED_OUT in statuses:
+        return RunStatus.FAILED
+    if NodeStatus.CANCELLED in statuses:
+        return RunStatus.CANCELLED
+    return RunStatus.SUCCEEDED
+
+
 @dataclass(frozen=True)
 class ActionOutcome:
     """An adapter's explicit result, including failures returned without raising.

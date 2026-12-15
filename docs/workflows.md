@@ -225,6 +225,14 @@ the graph or resend actuator commands. Missing resources or insufficient capacit
 reject startup. Storage failure closes admission and requests cooperative stop;
 inspect `journal_error` in the scheduler snapshot.
 
+The final node results and the run outcome share a synchronous commit. A
+one-node run without checkpoints therefore needs three commits for admission,
+dispatch and completion. Independent operations still commit their results
+separately. If SQLite rejects only the final run update or its audit event,
+a savepoint lets the journal retain confirmed results. Recovery derives the
+outcome from those results. If the whole transaction rolls back, the previous
+dispatch intent remains and recovery quarantines the operation as `UNKNOWN`.
+
 Use a local filesystem and one journal/engine per device domain. The journal
 holds an exclusive lifetime lock; retain its `.owner` sidecar while alive and do
 not inherit connections across `fork`. Automatic journal mode uses WAL/FULL on

@@ -8,6 +8,7 @@ distributed command ownership service.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -16,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Optional, Union
 
-from .model import NodeResult, NodeStatus, RunStatus, _name, _positive_int
+from .model import NodeResult, NodeStatus, RunStatus, _name, _positive_int, _run_status
 
 try:
     import sqlite3
@@ -99,16 +100,6 @@ def _read_json(value: Optional[str]) -> Any:
     if value == "{}":
         return {}
     return json.loads(value)
-
-
-def _run_status(statuses: set[NodeStatus]) -> str:
-    if NodeStatus.UNKNOWN in statuses:
-        return RunStatus.NEEDS_ATTENTION.value
-    if statuses.intersection({NodeStatus.FAILED, NodeStatus.TIMED_OUT}):
-        return RunStatus.FAILED.value
-    if NodeStatus.CANCELLED in statuses:
-        return RunStatus.CANCELLED.value
-    return RunStatus.SUCCEEDED.value
 
 
 class SQLiteJournal:
@@ -380,11 +371,16 @@ class SQLiteJournal:
             for run_id in affected_run_ids:
                 self._trim_events(db, run_id)
 
-    def _settle(self, run_id: str, result: NodeResult) -> None:
-        self._settle_many(run_id, (result,))
+    def _settle(
+        self, run_id: str, result: NodeResult, outcome: Optional[RunStatus]
+    ) -> None:
+        self._settle_many(run_id, (result,), outcome)
 
-    def _settle_many(self, run_id: str, results) -> None:
+    def _settle_many(
+        self, run_id: str, results, outcome: Optional[RunStatus]
+    ) -> None:
         """Commit one synchronous graph transition, including its skipped nodes."""
+        finish_error = None
         with self._transaction() as db:
             for result in results:
                 cursor = db.execute(
@@ -409,17 +405,30 @@ class SQLiteJournal:
                     db, run_id, result.node_id, "settled", result.status.value, trim=False
                 )
             self._trim_events(db, run_id)
+            if outcome is not None:
+                # Share the last commit, but keep confirmed results if SQLite
+                # rejects just the header or its event. A full rollback still
+                # leaves the original intent for conservative recovery.
+                db.execute("SAVEPOINT finish")
+                try:
+                    self._finish(db, run_id, outcome)
+                except (Exception, asyncio.CancelledError) as exc:
+                    if not db.in_transaction:
+                        raise
+                    db.execute("ROLLBACK TO finish")
+                    finish_error = exc
+                self._event_counts.pop(run_id, None)
+        if finish_error is not None:
+            raise finish_error
 
-    def _finish(self, run_id: str, status: RunStatus) -> None:
-        with self._transaction() as db:
-            cursor = db.execute(
-                "UPDATE runs SET status=?, finished_at=? WHERE run_id=?",
-                (status.value, time.time(), run_id),
-            )
-            if cursor.rowcount != 1:
-                raise JournalError("missing durable run record")
-            self._event(db, run_id, None, "finished", status.value)
-            self._event_counts.pop(run_id, None)
+    def _finish(self, db, run_id: str, status: RunStatus) -> None:
+        cursor = db.execute(
+            "UPDATE runs SET status=?, finished_at=? WHERE run_id=?",
+            (status.value, time.time(), run_id),
+        )
+        if cursor.rowcount != 1:
+            raise JournalError("missing durable run record")
+        self._event(db, run_id, None, "finished", status.value)
 
     def _checkpoint(self, run_id: str, node_id: str, data: Any) -> None:
         with self._transaction() as db:
@@ -540,7 +549,7 @@ class SQLiteJournal:
                             node["node_id"],
                         ),
                     )
-                record["status"] = _run_status(statuses)
+                record["status"] = _run_status(statuses).value
                 record["finished_at"] = time.time()
                 db.execute(
                     "UPDATE runs SET status=?, finished_at=? WHERE run_id=?",

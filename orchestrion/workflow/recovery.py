@@ -4,8 +4,8 @@ from collections import defaultdict, deque
 from typing import TYPE_CHECKING
 
 from .compiler import check_claims
-from .journal import JournalError, _has_reconciliation, _run_status
-from .model import NodeStatus, ResourceClaim, RunStatus
+from .journal import JournalError, _has_reconciliation
+from .model import NodeStatus, ResourceClaim, RunStatus, _run_status
 from .run import WorkflowRun
 
 if TYPE_CHECKING:
@@ -69,10 +69,7 @@ def restore_journal(engine: "WorkflowEngine") -> None:
                 held[record["run_id"]].append((node["node_id"], claims))
                 for claim in claims:
                     used[claim.resource] += claim.units
-        if (
-            record["finished_at"] is not None
-            and run_status.value != _run_status(statuses)
-        ):
+        if record["finished_at"] is not None and run_status != _run_status(statuses):
             raise JournalError("durable run outcome disagrees with its operations")
     for name, units in used.items():
         if units > engine._resources[name].capacity:

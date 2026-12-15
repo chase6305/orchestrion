@@ -59,6 +59,7 @@ class WorkflowRun:
                 for dependency in item.dependencies:
                     self._successors[dependency].append(node_id)
         self._unfinished = len(compiled)
+        self._unrecorded = len(compiled) if engine._journal is not None else 0
         self._policy = workflow.failure_policy
         self._results = {
             item.node.node_id: NodeResult(
@@ -92,6 +93,7 @@ class WorkflowRun:
         run._successors = {}
         run._ready_entries = {}
         run._unfinished = 0
+        run._unrecorded = 0
         run._policy = FailurePolicy.FAIL_FAST
         # Drop raw node dictionaries as we materialize results, including for
         # a single wide run whose rows dominate the entire recovery set.
@@ -221,9 +223,14 @@ class WorkflowRun:
         )
 
     def _transition(self, node_id: str, status: NodeStatus, **changes) -> None:
-        if status.terminal:
+        terminal = status.terminal
+        if terminal:
             changes["finished_at"] = time.time()
         self._results[node_id] = replace(
             self._results[node_id], status=status, **changes
         )
+        # Publishing the event may evict SDK feedback whose finalizer calls
+        # cancel(). Once the last result is terminal there is nothing to stop.
+        if terminal:
+            self._unfinished -= 1
         self._emit(node_id, "state", changes.get("error"))

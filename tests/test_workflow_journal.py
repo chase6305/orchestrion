@@ -271,6 +271,137 @@ def test_intent_is_committed_before_device_io_and_completion_before_wait_returns
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("mode", ["auto", "delete"])
+def test_final_outcome_shares_the_last_settlement_commit(tmp_path, mode):
+    async def scenario():
+        with SQLiteJournal(tmp_path / "cell.db", journal_mode=mode) as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                log = []
+                journal._db.set_trace_callback(log.append)
+                try:
+                    run = engine.submit(Workflow((Node("read", "echo"),)))
+                    assert (await run.wait(2)).status is RunStatus.SUCCEEDED
+                finally:
+                    journal._db.set_trace_callback(None)
+                # Admission and dispatch stay separate. A reader sees the last
+                # confirmed result and its run outcome together in commit three.
+                assert log.count("COMMIT") == 3
+                assert [event["kind"] for event in journal.events(run.run_id)] == [
+                    "admitted", "dispatch_intent", "settled", "finished"
+                ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("successor", [False, True])
+def test_feedback_eviction_cannot_publish_an_inconsistent_run(tmp_path, successor):
+    path = tmp_path / "cell.db"
+    expected = RunStatus.CANCELLED if successor else RunStatus.SUCCEEDED
+
+    async def first():
+        cancellations, observations = [], []
+
+        class CancelOnRelease(str):
+            def __del__(self):
+                run = engine.get_run_by_key("once")
+                cancellations.append(run.cancel())
+                # Capacity checks may retire completed runs synchronously.
+                try:
+                    engine.submit(Workflow((Node("other", "echo"),)))
+                except RuntimeError as exc:
+                    observations.append((str(exc), run.done))
+
+        async def report(context, inputs):
+            context.report(CancelOnRelease("final update"))
+
+        nodes = [Node("first", "report")]
+        if successor:
+            nodes.append(Node("next", "echo", after=("first",)))
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo), Action("report", report)],
+                journal=journal,
+                max_active_runs=1,
+                # Evict on the last completion or while making its successor ready.
+                max_events_per_run=len(nodes),
+            ) as engine:
+                run = engine.submit(Workflow(tuple(nodes)), idempotency_key="once")
+                assert (await run.wait(2)).status is expected
+                assert cancellations == [successor]
+                assert len(observations) == 1
+                assert "max_active_runs" in observations[0][0]
+                assert not observations[0][1]
+                assert engine.scheduler_snapshot()["scheduler_error"] is None
+                kinds = [e["kind"] for e in journal.events(run.run_id)]
+                assert kinds == [
+                    "admitted",
+                    "dispatch_intent",
+                    *(["settled"] * len(nodes)),
+                    "finished",
+                ]
+
+    async def restart():
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([], journal=journal) as engine:
+                result = await engine.get_run_by_key("once").wait(1)
+                assert result.status is expected
+                assert result.nodes["first"].status is NodeStatus.SUCCEEDED
+                if successor:
+                    assert result.nodes["next"].status is NodeStatus.CANCELLED
+
+    asyncio.run(first())
+    asyncio.run(restart())
+
+
+@pytest.mark.parametrize("failure", ["ABORT", "ROLLBACK"])
+def test_finish_failure_preserves_the_last_committed_device_state(tmp_path, failure):
+    path = tmp_path / "cell.db"
+    rolled_back = failure == "ROLLBACK"
+
+    async def first():
+        with SQLiteJournal(path, max_events_per_run=1) as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                journal._db.execute(
+                    "CREATE TEMP TRIGGER fail_finish BEFORE INSERT ON events "
+                    "WHEN NEW.kind='finished' BEGIN "
+                    f"SELECT RAISE({failure}, 'finish event failed'); END"
+                )
+                run = engine.submit(
+                    Workflow((Node("read", "echo", {"value": 42}),)),
+                    idempotency_key="read-once",
+                )
+                await run.wait(2)
+                error = engine.scheduler_snapshot()["journal_error"]
+                assert "finish event failed" in error
+                record = journal.get_run(run.run_id)
+                assert record["finished_at"] is None
+                node = record["nodes"][0]
+                assert node["status"] == ("running" if rolled_back else "succeeded")
+                assert node["lease_active"] == rolled_back
+                assert [e["kind"] for e in journal.events(run.run_id)] == [
+                    "dispatch_intent" if rolled_back else "settled"
+                ]
+
+    async def restart():
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([], journal=journal) as engine:
+                result = await engine.get_run_by_key("read-once").wait(1)
+                if rolled_back:
+                    assert result.status is RunStatus.NEEDS_ATTENTION
+                    assert result.nodes["read"].status is NodeStatus.UNKNOWN
+                else:
+                    assert result.status is RunStatus.SUCCEEDED
+                    assert result.nodes["read"].output == {"value": 42}
+                assert bool(engine.resource_snapshot()["quarantined"]) == rolled_back
+
+    asyncio.run(first())
+    asyncio.run(restart())
+
+
 @pytest.mark.parametrize("stage", ["_admit", "_start", "_settle", "_finish"])
 @pytest.mark.parametrize("error_type", [JournalError, asyncio.CancelledError])
 def test_journal_failure_closes_admission_and_preserves_conservative_recovery(
@@ -591,10 +722,12 @@ def test_durable_audit_is_bounded_and_progress_does_not_force_database_commits(
 @pytest.mark.parametrize("evict", [False, True])
 def test_appending_one_event_does_not_scan_the_retained_history(tmp_path, evict):
     async def finish_work(size):
-        # Cancelling before dispatch populates the audit trail in one transaction.
-        # Count SQLite work only for the final event, at and just below capacity.
+        # A dispatch and size-1 cancellations populate the audit trail in bulk.
+        # Measure a single checkpoint at and just below capacity.
         limit = size + (1 if evict else 2)
         steps = 0
+        entered = asyncio.Event()
+        events = []
 
         def tick():
             nonlocal steps
@@ -603,23 +736,30 @@ def test_appending_one_event_does_not_scan_the_retained_history(tmp_path, evict)
 
         path = tmp_path / f"{size}.db"
         with SQLiteJournal(path, max_events_per_run=limit) as journal:
-            async with WorkflowEngine(
-                [Action("echo", echo)], journal=journal
-            ) as engine:
-                run = engine.submit(
-                    Workflow(tuple(Node(str(i), "echo") for i in range(size)))
-                )
-                assert run.cancel()
+            async def hold(context, inputs):
+                entered.set()
+                await context.wait_cancelled()
                 journal._db.set_progress_handler(tick, 1)
                 try:
-                    assert (await run.wait(2)).status == RunStatus.CANCELLED
+                    context.checkpoint({"ticket": 42})
                 finally:
                     journal._db.set_progress_handler(None, 0)
+                events.extend(journal.events(context.run_id))
+
+            async with WorkflowEngine(
+                [Action("hold", hold)], journal=journal, max_concurrency=1
+            ) as engine:
+                run = engine.submit(
+                    Workflow(tuple(Node(str(i), "hold") for i in range(size)))
+                )
+                await asyncio.wait_for(entered.wait(), 2)
+                assert run.cancel()
+                assert (await run.wait(2)).status == RunStatus.CANCELLED
                 assert not journal._event_counts
-                events = journal.events(run.run_id)
                 assert len(events) == limit
-                assert events[0]["kind"] == ("settled" if evict else "admitted")
-                assert events[-1]["kind"] == "finished"
+                assert events[0]["kind"] == ("dispatch_intent" if evict else "admitted")
+                assert events[-1]["kind"] == "checkpoint"
+                assert journal.events(run.run_id)[-1]["kind"] == "finished"
                 return steps
 
     small = asyncio.run(finish_work(8))

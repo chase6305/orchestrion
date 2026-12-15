@@ -42,6 +42,7 @@ from .model import (
     Workflow,
     _name,
     _positive_int,
+    _run_status,
     _snapshot,
     _timeout,
 )
@@ -149,7 +150,7 @@ class WorkflowEngine:
         self._leases: Dict[str, Tuple[ResourceClaim, ...]] = {}
         self._quarantined: Dict[str, Tuple[WorkflowRun, str]] = {}
         self._runs: Dict[str, WorkflowRun] = {}
-        self._finished_runs: OrderedDict[str, WorkflowRun] = OrderedDict()
+        self._finished_runs: OrderedDict[str, RunStatus] = OrderedDict()
         self._workers = set()
         self._running_count = 0
         self._ready_sequence = 0
@@ -807,17 +808,12 @@ class WorkflowEngine:
             if settlements is None:
                 settlements = []
             settlements.append(run._results[node_id])
-        run._unfinished -= 1
-        if not propagate or node_id not in run._successors:
-            if run._unfinished == 0:
-                self._finished_runs[run.run_id] = run
-            if not deferred and settlements:
-                self._record_settlements(run, settlements)
-            return
-        completed = deque([node_id])
         # Visit affected graph edges once, rather than rescanning an entire DAG
         # after each completion. Iteration also supports very deep workflows.
         try:
+            if not propagate or node_id not in run._successors:
+                return
+            completed = deque([node_id])
             while completed:
                 predecessor = completed.popleft()
                 succeeded = run._results[predecessor].status == NodeStatus.SUCCEEDED
@@ -836,37 +832,38 @@ class WorkflowEngine:
                         )
                         if self._journal is not None:
                             settlements.append(run._results[successor])
-                        run._unfinished -= 1
                         completed.append(successor)
         finally:
             # Confirmed outcomes must reach disk even if successor admission
             # fails. Recovery must not see a finished run with running nodes.
-            if run._unfinished == 0:
-                self._finished_runs[run.run_id] = run
             if not deferred and settlements:
                 self._record_settlements(run, settlements)
+            elif settlements is None and not run._unfinished and not run.done:
+                self._finished_runs[run.run_id] = self._outcome(run)
 
     def _record_settlements(self, run: WorkflowRun, results) -> None:
+        # Successor admission can reenter cancellation while a predecessor's
+        # settlement is still being assembled. Count records handed to the
+        # journal, not just in-memory transitions, before finishing on disk.
+        run._unrecorded -= len(results)
+        outcome = self._outcome(run) if not run._unrecorded else None
         if len(results) == 1:
-            self._record_journal("_settle", run.run_id, results[0])
+            self._record_journal("_settle", run.run_id, results[0], outcome)
         else:
-            self._record_journal("_settle_many", run.run_id, results)
+            self._record_journal("_settle_many", run.run_id, results, outcome)
+        if outcome is not None:
+            self._finished_runs[run.run_id] = outcome
+
+    @staticmethod
+    def _outcome(run: WorkflowRun) -> RunStatus:
+        return _run_status({result.status for result in run._results.values()})
 
     def _finish_run(self, run: WorkflowRun) -> None:
-        self._finished_runs.pop(run.run_id, None)
+        # Retiring SDK inputs can reenter admission and finish other graphs.
+        outcome = self._finished_runs.pop(run.run_id, None)
         if run._deadline_timer is not None:
             run._deadline_timer.cancel()
-        statuses = {result.status for result in run._results.values()}
-        if NodeStatus.UNKNOWN in statuses:
-            run._status = RunStatus.NEEDS_ATTENTION
-        elif statuses.intersection({NodeStatus.FAILED, NodeStatus.TIMED_OUT}):
-            run._status = RunStatus.FAILED
-        elif run._cancelled or NodeStatus.CANCELLED in statuses:
-            run._status = RunStatus.CANCELLED
-        else:
-            run._status = RunStatus.SUCCEEDED
-        if self._journal is not None:
-            self._record_journal("_finish", run.run_id, run._status)
+        run._status = outcome or self._outcome(run)
         self._runs.pop(run.run_id)
         # Definitions may contain large input data; handles only retain results
         # and bounded events after completion. Only explicit submission keys and
@@ -883,10 +880,8 @@ class WorkflowEngine:
     def _finish_completed_runs(self) -> None:
         """Retire terminal graphs without scanning unrelated running adapters."""
         while self._finished_runs:
-            # Remove first: releasing SDK inputs can reenter admission and finish
-            # other queued graphs before this call resumes.
-            _, run = self._finished_runs.popitem(last=False)
-            self._finish_run(run)
+            run_id = next(iter(self._finished_runs))
+            self._finish_run(self._runs[run_id])
 
     async def _schedule(self) -> None:
         try:

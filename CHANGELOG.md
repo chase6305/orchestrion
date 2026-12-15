@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Commit the last SQLite node results and run outcome together. Keep confirmed
+  results when only the final run update fails. Prevent feedback cleanup from
+  cancelling an already terminal run or exposing an incomplete durable result.
 - Trim SQLite audit history without scanning retained events on each append.
   Encode checkpoint data once for the operation and its audit event.
 - Add two partial indexes to version 1 journals and batch restart reads.
