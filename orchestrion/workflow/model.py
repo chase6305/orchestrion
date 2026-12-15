@@ -12,7 +12,7 @@ def _name(value: str, label: str) -> str:
     """Capture the text used for identity before SQLite can adapt a subclass."""
     if not isinstance(value, str) or not str.strip(value):
         raise ValueError("{} must be a nonempty string".format(label))
-    return str.__str__(value)
+    return value if type(value) is str else str.__str__(value)
 
 
 def _operation_id(run_id: str, node_id: str) -> str:
@@ -195,21 +195,31 @@ class Node:
     stop_timeout: Optional[float] = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "node_id", _name(self.node_id, "node ID"))
-        object.__setattr__(self, "action", _name(self.action, "action name"))
+        node_id = _name(self.node_id, "node ID")
+        action = _name(self.action, "action name")
+        if node_id is not self.node_id:
+            object.__setattr__(self, "node_id", node_id)
+        if action is not self.action:
+            object.__setattr__(self, "action", action)
         if not isinstance(self.inputs, Mapping):
             raise TypeError("node inputs must be a mapping")
-        object.__setattr__(
-            self, "inputs", _snapshot(dict(self.inputs), references=True)
-        )
-        if isinstance(self.after, (str, bytes)):
-            raise TypeError("after must be a sequence of node IDs")
-        object.__setattr__(self, "after", tuple(self.after))
+        # Even an empty mapping needs its own copy. Only populated mappings
+        # need the recursive JSON and output-reference validation pass.
+        inputs = dict(self.inputs)
+        if inputs:
+            inputs = _snapshot(inputs, references=True)
+        object.__setattr__(self, "inputs", inputs)
+        if type(self.after) is not tuple:
+            if isinstance(self.after, (str, bytes)):
+                raise TypeError("after must be a sequence of node IDs")
+            object.__setattr__(self, "after", tuple(self.after))
         for dependency in self.after:
             _name(dependency, "dependency")
-        object.__setattr__(self, "claims", tuple(self.claims))
-        if any(not isinstance(claim, ResourceClaim) for claim in self.claims):
-            raise TypeError("claims must contain ResourceClaim objects")
+        if type(self.claims) is not tuple:
+            object.__setattr__(self, "claims", tuple(self.claims))
+        for claim in self.claims:
+            if not isinstance(claim, ResourceClaim):
+                raise TypeError("claims must contain ResourceClaim objects")
         if isinstance(self.priority, bool) or not isinstance(self.priority, int):
             raise TypeError("priority must be an integer")
         object.__setattr__(self, "priority", int.__int__(self.priority))

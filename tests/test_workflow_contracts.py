@@ -42,6 +42,27 @@ async def echo(context, inputs):
     return inputs
 
 
+def test_empty_node_inputs_are_isolated_and_iterable_fields_still_validate():
+    inputs = {}
+    claim = ResourceClaim("arm")
+    node = Node("n", "echo", inputs, after=iter(["prep"]), claims=iter([claim]))
+    inputs["late"] = 1
+    assert node.inputs == {}
+    assert node.after == ("prep",)
+    assert node.claims == (claim,)
+
+    class HiddenInputs(dict):
+        def __bool__(self):
+            return False
+
+    with pytest.raises(TypeError, match="finite JSON"):
+        Node("n", "echo", HiddenInputs(value=object()))
+    with pytest.raises(TypeError, match="sequence of node IDs"):
+        Node("n", "echo", after="prep")
+    with pytest.raises(TypeError, match="ResourceClaim"):
+        Node("n", "echo", claims=("arm",))
+
+
 @pytest.mark.skipif(
     not hasattr(asyncio, "eager_task_factory"), reason="requires eager task support"
 )
