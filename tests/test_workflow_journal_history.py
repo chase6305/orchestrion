@@ -251,7 +251,14 @@ def test_recovered_operations_with_equal_claims_release_units_independently(tmp_
 
 @pytest.mark.parametrize(
     "field, invalid",
-    [("output", "{"), ("checkpoint", '{"id":1,"id":2}'), ("claims", "[]")],
+    [
+        ("output", "{"),
+        ("checkpoint", '{"id":1,"id":2}'),
+        ("claims", "[]"),
+        ("output", '{"samples":[-Infinity]}'),
+        ("checkpoint", "[1e9999]"),
+        ("claims", '{"arm":NaN}'),
+    ],
 )
 def test_recovery_checks_unretained_data_before_changing_interrupted_work(
     tmp_path, field, invalid
@@ -272,8 +279,29 @@ def test_recovery_checks_unretained_data_before_changing_interrupted_work(
             db.execute(f"UPDATE nodes SET {field}=? WHERE node_id='a'", (invalid,))
         before = list(db.iterdump())
         with pytest.raises(JournalError):
+            journal.get_run("old")
+        with pytest.raises(JournalError):
             asyncio.run(recover(journal))
         assert list(db.iterdump()) == before
+
+
+def test_audit_details_reject_nonfinite_numbers_and_keep_valid_json(tmp_path):
+    with SQLiteJournal(tmp_path / "cell.db") as journal:
+        with journal._transaction() as db:
+            db.execute(
+                "INSERT INTO runs VALUES ('old', NULL, NULL, 'running', 1, 1, NULL)"
+            )
+            db.execute(
+                "INSERT INTO events(run_id,kind,timestamp,detail) "
+                "VALUES ('old','checkpoint',1,'[Infinity]')"
+            )
+        with pytest.raises(JournalError, match="nonfinite JSON number"):
+            journal.events("old")
+        valid = '["Infinity","NaN",-0.0,5e-324,1.7976931348623157e+308]'
+        with journal._transaction() as db:
+            db.execute("UPDATE events SET detail=?", (valid,))
+        detail = journal.events("old")[0]["detail"]
+        assert json.dumps(detail, separators=(",", ":"), allow_nan=False) == valid
 
 
 def test_interrupted_queue_recovers_in_groups_without_losing_a_late_lease(tmp_path):

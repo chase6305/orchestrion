@@ -97,7 +97,8 @@ The engine treats a UTF-16 surrogate pair in JSON text or a resource
 name as the corresponding Unicode character, matching the JSON decoder. This
 keeps inputs, results and checkpoints consistent across replay. Two keys that
 encode to the same field name are rejected. Reading an older record with
-duplicate fields raises `JournalError` because the original value is ambiguous.
+duplicate fields or nonfinite JSON numbers raises `JournalError`. This
+includes exponents that overflow a Python float.
 
 Optional engine limits `max_input_bytes_per_node`, `max_output_bytes_per_node`
 and `max_feedback_bytes_per_report` measure compact ASCII JSON. The input limit

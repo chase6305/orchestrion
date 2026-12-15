@@ -38,7 +38,7 @@
   and journal records. Ignore custom string comparisons that could release the
   wrong lease or treat an unknown outcome as a success.
 - Match resource names, references and JSON text across replay. Reject duplicate
-  JSON keys before they can hide occupied capacity or change a result on restart.
+  JSON keys and nonfinite numbers before changing interrupted runs on restart.
   Keep an operation unknown if JSON decoding would change its device ticket.
 - Recover interrupted nodes together by run and prior state, with one completion
   timestamp per group. Keep only outstanding lease information in memory for

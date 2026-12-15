@@ -1582,6 +1582,8 @@ def test_fault_mid_graph_stop_rolls_back_entire_durable_transition(tmp_path, sto
         ("UPDATE nodes SET lease_active=0", "no reconciliation evidence"),
         ("UPDATE nodes SET lease_active=2", "invalid lease flag"),
         ("UPDATE nodes SET claims='[]'", "invalid resource claims"),
+        ("UPDATE nodes SET output='[NaN]'", "nonfinite JSON number"),
+        ("UPDATE nodes SET checkpoint='{\"ticket\":1e999}'", "nonfinite JSON number"),
         (
             "UPDATE nodes SET claims='{\"arm\":2,\"\\u0061rm\":1}'",
             "duplicate JSON object key",

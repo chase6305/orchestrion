@@ -176,7 +176,20 @@ def _unique_fields(pairs) -> dict:
     return fields
 
 
-_DECODER = json.JSONDecoder(object_pairs_hook=_unique_fields)
+def _finite_float(value: str) -> float:
+    # parse_constant handles NaN and Infinity. A valid exponent such as
+    # 1e9999 can also overflow the float used for a live workflow result.
+    number = float(value)
+    if not math.isfinite(number):
+        raise JournalError("nonfinite JSON number in journal")
+    return number
+
+
+_DECODER = json.JSONDecoder(
+    object_pairs_hook=_unique_fields,
+    parse_float=_finite_float,
+    parse_constant=_finite_float,
+)
 
 
 def _read_json(value: Optional[str]) -> Any:
@@ -188,7 +201,10 @@ def _read_json(value: Optional[str]) -> Any:
         return {}
     if not isinstance(value, str):
         raise JournalError("invalid JSON storage in journal")
-    return _DECODER.decode(value)
+    try:
+        return _DECODER.decode(value)
+    except RecursionError as exc:
+        raise JournalError("journal JSON exceeds the decoder nesting limit") from exc
 
 
 def _read_claims(value: str) -> dict:
