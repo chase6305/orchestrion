@@ -363,7 +363,9 @@ Late checkpoints and reconciliations reuse that run's event count until its
 last outstanding operation is confirmed. A rollback discards cached counts.
 If trimming removes fewer rows than required, the associated write fails.
 
-Engine key pruning commits to disk. `journal.prune_completed_runs(keep_last=...)`
+Engine key pruning commits the entire batch in one transaction. Rollback
+journals can release larger groups with one update when they fit SQLite's
+parameter limit. `journal.prune_completed_runs(keep_last=...)`
 retains the newest eligible runs by submission order. It looks up completed
 unkeyed records directly and checks their operations against the recovery
 index. It preserves unresolved operations, including unknown outcomes without

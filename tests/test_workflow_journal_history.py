@@ -865,14 +865,46 @@ def test_history_limits_beyond_sqlite_row_ids_preserve_reconciliation(tmp_path):
     asyncio.run(scenario())
 
 
-def test_partial_key_pruning_keeps_all_keys_in_memory_and_on_disk(tmp_path):
+def test_key_pruning_respects_the_connection_variable_limit(tmp_path):
     async def scenario():
-        with SQLiteJournal(tmp_path / "cell.db") as journal:
+        with SQLiteJournal(tmp_path / "cell.db", journal_mode="delete") as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                graph = Workflow((Node("a", "echo"),))
+                keys = [f"cycle'?-传感器-{i}" for i in range(33)]
+                for key in keys:
+                    await engine.submit(graph, idempotency_key=key).wait(1)
+                db = journal._db
+                for keep in (17, 1):
+                    limited = keep == 1 and hasattr(db, "setlimit")
+                    if limited:
+                        db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 15)
+                    statements = []
+                    db.set_trace_callback(statements.append)
+                    try:
+                        assert engine.prune_idempotency_keys(keep) == 16
+                    finally:
+                        db.set_trace_callback(None)
+                    assert statements.count("COMMIT") == 1
+                    updates = [s for s in statements if s.startswith("UPDATE runs")]
+                    assert len(updates) == (16 if limited else 1)
+                    stored = [run["idempotency_key"] for run in journal._load()]
+                    assert stored == keys[-keep:]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("size", [2, 16])
+def test_partial_key_pruning_keeps_all_keys_in_memory_and_on_disk(tmp_path, size):
+    async def scenario():
+        with SQLiteJournal(tmp_path / "cell.db", journal_mode="delete") as journal:
             async with WorkflowEngine(
                 [Action("echo", echo)], journal=journal
             ) as engine:
                 workflow = Workflow((Node("a", "echo"),))
-                for key in ("a", "b"):
+                keys = "abcdefghijklmnop"[:size]
+                for key in keys:
                     await engine.submit(workflow, idempotency_key=key).wait(2)
                 journal._db.execute(
                     "CREATE TEMP TRIGGER ignore_prune BEFORE UPDATE ON runs "
@@ -880,8 +912,10 @@ def test_partial_key_pruning_keeps_all_keys_in_memory_and_on_disk(tmp_path):
                 )
                 with pytest.raises(JournalError, match="during key pruning"):
                     engine.prune_idempotency_keys(0)
-                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 2
-                for key in ("a", "b"):
+                assert (
+                    engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == size
+                )
+                for key in keys:
                     run = engine.get_run_by_key(key)
                     assert journal.get_run(run.run_id)["idempotency_key"] == key
 

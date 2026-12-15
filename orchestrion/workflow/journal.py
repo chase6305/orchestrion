@@ -630,13 +630,30 @@ class SQLiteJournal:
             if last:
                 self._event_counts.pop(run_id, None)
 
-    def _prune_keys(self, keys) -> None:
+    def _placeholders(self, count: int) -> Optional[str]:
+        """Bind one nonempty list if it fits this connection's variable limit."""
+        limit = (
+            self._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+            if hasattr(self._db, "getlimit")
+            else 999  # SQLite's historical default on older Python builds.
+        )
+        return "?," * (count - 1) + "?" if 0 < count <= limit else None
+
+    def _prune_keys(self, keys: Sequence[str]) -> None:
+        update = (
+            "UPDATE runs SET idempotency_key=NULL, fingerprint=NULL "
+            "WHERE idempotency_key"
+        )
         with self._transaction() as db:
-            cursor = db.executemany(
-                "UPDATE runs SET idempotency_key=NULL, fingerprint=NULL "
-                "WHERE idempotency_key=?",
-                ((key,) for key in keys),
-            )
+            # The temporary IN index pays off for larger rollback-journal
+            # batches. WAL and small groups were faster with the point update.
+            slots = None
+            if self.journal_mode == "delete" and len(keys) >= 16:
+                slots = self._placeholders(len(keys))
+            if slots is None:
+                cursor = db.executemany(update + "=?", zip(keys))
+            else:
+                cursor = db.execute(f"{update} IN ({slots})", keys)
             if cursor.rowcount != len(keys):
                 raise JournalError("missing durable submission during key pruning")
 
@@ -652,14 +669,9 @@ class SQLiteJournal:
         """Fetch selected operations in insertion order without sorting payloads."""
         # Reuse the selected IDs. Repeating the recovery query can recheck a
         # long history of reconciliation evidence just to restore one run.
-        limit = (
-            self._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
-            if hasattr(self._db, "getlimit")
-            else 999  # SQLite's historical default on older Python builds.
-        )
-        if len(records) <= limit:
+        required = self._placeholders(len(records))
+        if required is not None:
             params = tuple(records)
-            required = ",".join("?" * len(params))
         else:
             # Keep two queries even for histories over SQLite's bind limit.
             required, params = _RECOVERY_IDS, ()
