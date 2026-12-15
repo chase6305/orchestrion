@@ -15,6 +15,13 @@ def _name(value: str, label: str) -> str:
     return value if type(value) is str else str.__str__(value)
 
 
+def _error_message(value: str, label: str) -> str:
+    """Capture diagnostics without invoking SDK truth tests or SQLite adapters."""
+    if not isinstance(value, str):
+        raise TypeError(f"{label} must be a string or None")
+    return str.__str__(value)
+
+
 def _operation_id(run_id: str, node_id: str) -> str:
     """Encode one node component so nested paths cannot alias literal slashes."""
     return run_id + "/" + quote(node_id, safe="", errors="surrogatepass")
@@ -315,8 +322,8 @@ class ActionOutcome:
             raise ValueError(
                 "action outcome must be succeeded, failed, cancelled or unknown"
             )
-        if self.error is not None and not isinstance(self.error, str):
-            raise TypeError("action error must be a string or None")
+        if self.error is not None:
+            object.__setattr__(self, "error", _error_message(self.error, "action error"))
         object.__setattr__(self, "status", status)
 
     @classmethod

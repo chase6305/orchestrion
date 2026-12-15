@@ -20,6 +20,7 @@ from .async_tools import (
 from .model import (
     ActionOutcome,
     ExecutionUncertain,
+    _error_message,
     _name,
     _positive_int,
     _snapshot,
@@ -49,12 +50,13 @@ class OperationUpdate:
     feedback: Any = None
 
     def __post_init__(self) -> None:
-        _name(self.ticket, "operation ticket")
+        object.__setattr__(self, "ticket", _name(self.ticket, "operation ticket"))
         object.__setattr__(self, "status", OperationStatus(self.status))
         object.__setattr__(self, "output", _snapshot(self.output))
         object.__setattr__(self, "feedback", _snapshot(self.feedback))
-        if self.error is not None and not isinstance(self.error, str):
-            raise TypeError("operation error must be a string or None")
+        if self.error is not None:
+            message = _error_message(self.error, "operation error")
+            object.__setattr__(self, "error", message)
 
 
 class OperationRejected(RuntimeError):
@@ -205,7 +207,11 @@ class TicketAction:
             if ticket.error_type is not None and issubclass(ticket.error_type, OperationRejected):
                 return ActionOutcome.failed(ticket.error)
             return ActionOutcome.unknown("remote submission outcome is unknown: " + ticket.error)
-        if not isinstance(ticket, str) or not ticket.strip():
+        # Use the same text for the durable ticket and all later comparisons.
+        # An SDK string subclass must not confirm a different operation.
+        try:
+            ticket = _name(ticket, "operation ticket")
+        except ValueError:
             return ActionOutcome.unknown("device returned an invalid operation ticket")
 
         try:

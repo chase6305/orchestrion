@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use plain SDK ticket and error text for remote confirmations and journal
+  records. Ignore custom string comparisons that could release the wrong lease.
 - Match resource names and node references by their stored text. Reject duplicate
   names in a journal claim before they can hide occupied capacity on restart.
 - Recover interrupted nodes together by run and prior state, with one completion

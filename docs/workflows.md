@@ -297,7 +297,11 @@ bind `TicketAction(backend)` as the action handler. It sends
 `context.operation_id` as the protocol key, persists accepted tickets with
 `context.checkpoint()` and polls for final results. Submit is never retried
 automatically. Lost submit responses, unavailable results and missing stop
-confirmation become `UNKNOWN`. Backend I/O must be bounded. Checkpoints replace
+confirmation become `UNKNOWN`. Tickets use the same plain text for checkpoints,
+queries, cancellation and receipt matching. A blank ticket or a final receipt
+for a different ticket cannot release the lease. Action and operation errors
+also retain their underlying text across journal writes.
+Backend I/O must be bounded. Checkpoints replace
 previous metadata and have a 64 KiB compact ASCII JSON limit; a draining adapter
 can persist a late ticket without changing the outcome or releasing its lease.
 
