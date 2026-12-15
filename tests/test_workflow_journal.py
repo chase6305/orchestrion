@@ -455,10 +455,14 @@ def test_unknown_unkeyed_operation_is_restored_and_cannot_be_pruned(tmp_path):
     run_id = asyncio.run(first())
 
     async def restart():
-        with SQLiteJournal(path) as journal:
+        with SQLiteJournal(path, max_events_per_run=2) as journal:
             async with WorkflowEngine([], [Resource("arm")], journal=journal) as engine:
                 assert engine.resource_snapshot()["quarantined"][run_id + "/lost"]
                 engine.confirm_quiescent(run_id + "/lost", evidence="manual inspection")
+                assert [event["kind"] for event in journal.events(run_id)] == [
+                    "finished",
+                    "reconciled",
+                ]
                 assert journal.prune_completed_runs(0) == 1
 
     asyncio.run(restart())
@@ -515,6 +519,67 @@ def test_durable_audit_is_bounded_and_progress_does_not_force_database_commits(
                     journal.events(run.run_id, after=events[-2]["sequence"])
                     == events[-1:]
                 )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("evict", [False, True])
+def test_appending_one_event_does_not_scan_the_retained_history(tmp_path, evict):
+    async def finish_work(size):
+        # Cancelling before dispatch populates the audit trail in one transaction.
+        # Count SQLite work only for the final event, at and just below capacity.
+        limit = size + (1 if evict else 2)
+        steps = 0
+
+        def tick():
+            nonlocal steps
+            steps += 1
+            return 0
+
+        path = tmp_path / f"{size}.db"
+        with SQLiteJournal(path, max_events_per_run=limit) as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                run = engine.submit(
+                    Workflow(tuple(Node(str(i), "echo") for i in range(size)))
+                )
+                assert run.cancel()
+                journal._db.set_progress_handler(tick, 1)
+                try:
+                    assert (await run.wait(2)).status == RunStatus.CANCELLED
+                finally:
+                    journal._db.set_progress_handler(None, 0)
+                assert not journal._event_counts
+                events = journal.events(run.run_id)
+                assert len(events) == limit
+                assert events[0]["kind"] == ("settled" if evict else "admitted")
+                assert events[-1]["kind"] == "finished"
+                return steps
+
+    small = asyncio.run(finish_work(8))
+    large = asyncio.run(finish_work(1024))
+    assert 0 < large < 3 * small
+
+
+def test_rolled_back_event_does_not_evict_a_committed_event(tmp_path):
+    async def scenario():
+        with SQLiteJournal(tmp_path / "cell.db", max_events_per_run=4) as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                run = engine.submit(Workflow((Node("n", "echo"),)))
+                with pytest.raises(JournalError, match="abort event"):
+                    with journal._transaction() as db:
+                        journal._event(db, run.run_id, "n", "checkpoint", {"id": 1})
+                        raise JournalError("abort event")
+                assert (await run.wait(1)).status == RunStatus.SUCCEEDED
+                assert [e["kind"] for e in journal.events(run.run_id)] == [
+                    "admitted",
+                    "dispatch_intent",
+                    "settled",
+                    "finished",
+                ]
 
     asyncio.run(scenario())
 

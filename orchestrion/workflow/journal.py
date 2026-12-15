@@ -102,6 +102,9 @@ class SQLiteJournal:
             raise ValueError("a durable journal requires a filesystem path")
         self.path = str(Path(path).expanduser().resolve())
         self._event_limit = int.__int__(max_events_per_run)
+        # Only newly admitted, active runs have a known event count. Historical
+        # runs may have been written with a different retention limit.
+        self._event_counts: Dict[str, int] = {}
         self._pid = os.getpid()
         self._owner = None
         self._bound = False
@@ -198,14 +201,20 @@ class SQLiteJournal:
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         self._check_open()
+        committed = False
         try:
             with self._db:
                 # Connection context managers alone do not begin a transaction
                 # for DDL. Schema creation and header versions must be atomic too.
                 self._db.execute("BEGIN IMMEDIATE")
                 yield self._db
+            committed = True
         except (sqlite3.Error, OSError) as exc:
             raise JournalError("journal transaction failed: " + str(exc)) from exc
+        finally:
+            if not committed:
+                # A batch may have advanced multiple counts before rollback.
+                self._event_counts.clear()
 
     def _bind(self, engine) -> None:
         self._check_open()
@@ -221,16 +230,28 @@ class SQLiteJournal:
             "INSERT INTO events(run_id,node_id,kind,timestamp,detail) VALUES(?,?,?,?,?)",
             (run_id, node_id, kind, time.time(), _json(detail)),
         )
+        if run_id in self._event_counts:
+            self._event_counts[run_id] += 1
         if trim:
             self._trim_events(db, run_id)
 
     def _trim_events(self, db, run_id) -> None:
-        # Indexed per-run history, independent of potentially interleaved run IDs.
+        count = self._event_counts.get(run_id)
+        if count is None:
+            # Recovery, late checkpoints and reconciliation have no cached count.
+            order, offset = "DESC", self._event_limit
+        elif count <= self._event_limit:
+            return
+        else:
+            # Walk only the evicted prefix, even when other runs' sequences
+            # interleave with this one. A single append evicts at most one row.
+            order, offset = "ASC", count - self._event_limit - 1
+            self._event_counts[run_id] = self._event_limit
         db.execute(
             "DELETE FROM events WHERE run_id=? AND sequence <= ("
             "SELECT sequence FROM events WHERE run_id=? "
-            "ORDER BY sequence DESC LIMIT 1 OFFSET ?)",
-            (run_id, run_id, self._event_limit),
+            f"ORDER BY sequence {order} LIMIT 1 OFFSET ?)",
+            (run_id, run_id, offset),
         )
 
     def _admit(self, run, compiled, fingerprint) -> None:
@@ -262,6 +283,7 @@ class SQLiteJournal:
                     for item in compiled
                 ),
             )
+            self._event_counts[run.run_id] = 0
             self._event(db, run.run_id, None, "admitted")
 
     def _start(self, run_id: str, result: NodeResult) -> None:
@@ -327,6 +349,7 @@ class SQLiteJournal:
             if cursor.rowcount != 1:
                 raise JournalError("missing durable run record")
             self._event(db, run_id, None, "finished", status.value)
+            self._event_counts.pop(run_id, None)
 
     def _checkpoint(self, run_id: str, node_id: str, data: Any) -> None:
         with self._transaction() as db:
