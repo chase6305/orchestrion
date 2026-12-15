@@ -23,7 +23,8 @@
   to avoid checking old reconciliation evidence twice on restart.
 - Report the count of prunable workflow keys without walking completed runs.
   Count a key once even when the final confirmation arrives inside its
-  completion callback. Skip the retained tail when pruning old keys.
+  completion callback. Skip previously checked protected keys and the
+  retained tail when pruning old keys.
 - Detach pruned submission keys together so handle cleanup can safely reuse a
   key from the same batch, including after a durable commit.
 - Capture the current action of a workflow node subclass before checking its

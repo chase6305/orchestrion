@@ -158,6 +158,8 @@ class WorkflowEngine:
         self._submissions: Dict[str, Tuple[str, WorkflowRun]] = {}
         # Count each keyed run once until both completion and final confirmation.
         self._protected_key_count = 0
+        self._prune_queue = deque()
+        self._skipped_keys: Dict[str, None] = {}
         self._used = dict.fromkeys(self._resources, 0)
         self._leases: Dict[str, Tuple[ResourceClaim, ...]] = {}
         self._quarantined: Dict[str, Tuple[_PendingConfirmations, str]] = {}
@@ -183,7 +185,7 @@ class WorkflowEngine:
         self._journal = journal
         self._dispatch_barrier = None if journal is None else DispatchBarrier(self)
         self._pending_results: Optional[Tuple[str, List[NodeResult]]] = None
-        self._deferred_stops = deque()
+        self._deferred_stops = None
         self._journal_error: Optional[str] = None
         self._journal_loaded = False
         if journal is not None:
@@ -486,6 +488,7 @@ class WorkflowEngine:
         if idempotency_key is not None:
             self._submissions[idempotency_key] = (fingerprint, run)
             self._protected_key_count += 1
+            self._prune_queue.append(idempotency_key)
         try:
             for item in compiled:
                 if not item.dependencies:
@@ -524,6 +527,7 @@ class WorkflowEngine:
             if idempotency_key is not None:
                 self._record_journal("_prune_keys", (idempotency_key,), strict=True)
                 self._submissions.pop(idempotency_key)
+                self._prune_queue.remove(idempotency_key)
             raise
         self._wake.set()
         return run
@@ -546,6 +550,12 @@ class WorkflowEngine:
             return
         run._key_released = True
         self._protected_key_count -= 1
+        # Revisit this run and every newer skipped key. The older protected
+        # prefix can stay out of the next search, even for reverse confirmations.
+        key = run.idempotency_key
+        while key in self._skipped_keys:
+            candidate, _ = self._skipped_keys.popitem()
+            self._prune_queue.appendleft(candidate)
 
     def prune_idempotency_keys(self, keep_last: int = 1000) -> int:
         """Forget old settled submissions, explicitly allowing those keys to run again.
@@ -560,14 +570,22 @@ class WorkflowEngine:
         count = self._prunable_key_count - keep_last
         if count <= 0:
             return 0
-        # Skip protected runs in submission order. Leave the retained tail alone.
+        # The skipped prefix followed by the queue is the submission order.
+        # Advance neither until the durable key removal has committed.
         removed = []
-        for key, (_, run) in self._submissions.items():
-            if run._key_prunable:
+        skipped = []
+        for key in self._prune_queue:
+            if self._submissions[key][1]._key_prunable:
                 removed.append(key)
                 if len(removed) == count:
                     break
+            else:
+                skipped.append(key)
         self._record_journal("_prune_keys", removed, strict=True)
+        for _ in range(len(removed) + len(skipped)):
+            self._prune_queue.popleft()
+        for key in skipped:
+            self._skipped_keys[key] = None
         # Releasing a handle can invoke cleanup that prunes or reuses another
         # key in this batch. Detach every entry before releasing any handle.
         retired = [self._submissions.pop(key) for key in removed]
@@ -754,6 +772,8 @@ class WorkflowEngine:
             if self._journal._writing:
                 # A callback can cancel during dispatch or checkpoint commit.
                 # Stop immediately, but record unstarted nodes after the write.
+                if self._deferred_stops is None:
+                    self._deferred_stops = deque()
                 self._deferred_stops.append((run, settlements))
             else:
                 self._record_settlements(run, settlements)

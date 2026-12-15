@@ -468,16 +468,30 @@ def test_pruning_skips_protected_keys_and_stops_before_the_retained_tail(monkeyp
         async with WorkflowEngine(actions) as engine:
             first = engine.submit(mixed, idempotency_key="first")
             try:
-                for key in ("second", "third", "fourth"):
+                blocked = engine.submit(
+                    Workflow((Node("late", "lost"),)), idempotency_key="blocked"
+                )
+                assert (await blocked.wait(1)).status is RunStatus.NEEDS_ATTENTION
+                for key in ("second", "third", "fourth", "fifth"):
                     await engine.submit(single, idempotency_key=key).wait(1)
                 monkeypatch.setattr(WorkflowRun, "_key_prunable", property(inspect))
-                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 3
-                assert engine.prune_idempotency_keys(3) == 0
+                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 4
+                assert engine.prune_idempotency_keys(4) == 0
                 assert checked == []
-                assert engine.prune_idempotency_keys(2) == 1
-                assert set(checked).isdisjoint({"third", "fourth"})
+                assert engine.prune_idempotency_keys(3) == 1
+                assert set(checked).isdisjoint({"third", "fourth", "fifth"})
                 assert engine.get_run_by_key("second") is None
                 assert engine.get_run_by_key("first") is first
+                checked.clear()
+                assert engine.prune_idempotency_keys(2) == 1
+                assert checked == ["third"]
+                assert engine.get_run_by_key("third") is None
+                # A late confirmation only reopens the affected suffix.
+                checked.clear()
+                engine.confirm_quiescent(blocked.operation_id("late"), evidence="idle")
+                assert engine.prune_idempotency_keys(2) == 1
+                assert checked == ["blocked"]
+                assert engine.get_run_by_key("blocked") is None
                 engine.confirm_quiescent(first.operation_id("a"), evidence="stopped")
                 # An early confirmation must not make an active key eligible.
                 assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 2
@@ -488,7 +502,8 @@ def test_pruning_skips_protected_keys_and_stops_before_the_retained_tail(monkeyp
             assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 3
             assert engine.prune_idempotency_keys(2) == 1
             assert engine.get_run_by_key("first") is None
-            assert engine.get_run_by_key("third") is not None
+            assert engine.get_run_by_key("fourth") is not None
+            assert engine.get_run_by_key("fifth") is not None
 
     asyncio.run(scenario())
 
