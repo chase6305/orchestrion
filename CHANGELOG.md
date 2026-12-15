@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep admission closed during SQLite recovery, including reentrant callbacks
+  and eager scheduling. Release journal ownership on context exit after a
+  cancelled recovery.
 - Respect keys claimed by a callback during workflow admission. Prevent
   duplicate in-memory dispatch and SQLite key conflicts during run cleanup
   and handle creation.

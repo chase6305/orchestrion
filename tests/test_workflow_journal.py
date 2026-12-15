@@ -885,6 +885,75 @@ def test_uninitialized_durable_snapshot_does_not_claim_resources_are_free(tmp_pa
         asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("eager", [False, True])
+def test_recovery_rejects_reentrant_admission_until_leases_are_restored(
+    tmp_path, eager
+):
+    if eager and not hasattr(asyncio, "eager_task_factory"):
+        pytest.skip("requires eager task support")
+    path = tmp_path / "cell.db"
+    interrupted = crash_device_process(path)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        original = loop.get_task_factory()
+        calls, errors = [], []
+        graph = Workflow((Node("next", "move"),))
+
+        async def move(context, inputs):
+            calls.append(context.operation_id)
+
+        def submit_during_read(statement):
+            journal._db.set_trace_callback(None)
+            try:
+                engine.submit(graph, idempotency_key="follow-up")
+            except RuntimeError as error:
+                errors.append(str(error))
+
+        with SQLiteJournal(path) as journal:
+            engine = WorkflowEngine(
+                [Action("move", move, (ResourceClaim("arm"),))],
+                [Resource("arm")],
+                journal=journal,
+            )
+            journal._db.set_trace_callback(submit_during_read)
+            if eager:
+                loop.set_task_factory(asyncio.eager_task_factory)
+            try:
+                async with engine:
+                    assert errors == ["journal recovery is in progress"]
+                    assert engine.get_run_by_key("follow-up") is None
+                    run = engine.submit(graph, idempotency_key="follow-up")
+                    await asyncio.sleep(0)
+                    assert run.snapshot().nodes["next"].status is NodeStatus.READY
+                    assert engine.resource_snapshot()["resources"]["arm"]["used"] == 1
+                    assert not calls
+                    engine.confirm_quiescent(interrupted["operation"], evidence="idle")
+                    assert (await run.wait(1)).status is RunStatus.SUCCEEDED
+                    assert calls == [run.operation_id("next")]
+            finally:
+                loop.set_task_factory(original)
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_recovery_closes_admission_and_releases_the_journal(tmp_path):
+    path = tmp_path / "cell.db"
+
+    async def scenario():
+        with SQLiteJournal(path) as journal:
+            engine = WorkflowEngine([Action("echo", echo)], journal=journal)
+            with patch.object(journal, "_load", side_effect=asyncio.CancelledError):
+                with pytest.raises(asyncio.CancelledError):
+                    await engine.__aenter__()
+            with pytest.raises(RuntimeError, match="closed"):
+                engine.submit(Workflow((Node("n", "echo"),)))
+        with SQLiteJournal(path) as journal:
+            assert journal._load() == []
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("failure_at", ["driver", "ready_queue"])
 def test_scheduler_start_failure_releases_idempotency_key_on_disk_and_in_memory(
     tmp_path,

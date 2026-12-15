@@ -199,7 +199,7 @@ class WorkflowEngine:
             self._workers_drained.set()
             try:
                 self._restore_journal()
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 self._closed = True
                 self._journal_error = _error_text(exc)
                 raise
@@ -348,6 +348,10 @@ class WorkflowEngine:
         self._check_driver()
         if self._closed:
             raise RuntimeError("WorkflowEngine is closed")
+        # A SQLite callback can reenter submit() on the owning loop before
+        # recovery has published previous keys and reserved their resources.
+        if self._journal is not None and not self._journal_loaded:
+            raise RuntimeError("journal recovery is in progress")
 
     def _check_admission(
         self, key: Optional[str] = None, fingerprint: Optional[str] = None

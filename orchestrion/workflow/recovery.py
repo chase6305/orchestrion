@@ -128,9 +128,9 @@ def restore_journal(engine: "WorkflowEngine") -> None:
             operation_id = _operation_id(owner.run_id, node_id)
             leases[operation_id] = claims
             quarantined[operation_id] = (owner, node_id)
-    # Publish the fully reconstructed ownership map as one event-loop turn.
-    engine._submissions.update(submissions)
+    # Admission stays closed until these complete maps have been published.
+    engine._submissions = submissions
     engine._protected_key_count = protected_keys
-    engine._leases.update(leases)
-    engine._quarantined.update(quarantined)
-    engine._used.update(used)
+    engine._leases = leases
+    engine._quarantined = quarantined
+    engine._used = used
