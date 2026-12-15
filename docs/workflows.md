@@ -227,8 +227,11 @@ Admission and dispatch intent commit before device I/O. Completed keyed results
 replay across restarts. Interrupted dispatched operations become `UNKNOWN` and
 keep their claims; unstarted nodes become `CANCELLED`. Recovery does not resume
 the graph or resend actuator commands. Missing resources or insufficient capacity
-reject startup. Storage failure closes admission and requests cooperative stop;
-inspect `journal_error` in the scheduler snapshot.
+reject startup. A journal write failure closes admission, blocks adapter entry
+even for peers whose dispatch intents just committed, and requests cooperative
+stop for active adapters. Inspect `journal_error` in the scheduler snapshot.
+On restart, an intent without a durable result still requires reconciliation
+even if the live engine blocked the adapter before it ran.
 
 The final node results and the run outcome share a synchronous commit. A
 one-node run without checkpoints therefore needs three commits for admission,

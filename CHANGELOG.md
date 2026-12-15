@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Block adapter entry after a journal write fails, including peers released by
+  the same dispatch commit before the engine's stop callback runs.
 - Preserve submission keys, operation identity and reconciliation evidence
   when an SDK string subclass has a custom SQLite adapter.
 - Commit the last SQLite node results and run outcome together. Keep confirmed

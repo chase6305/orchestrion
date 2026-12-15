@@ -1169,6 +1169,10 @@ class WorkflowEngine:
                 self._expire_node(run, node.node_id)
             if context.cancel_requested:
                 return ActionOutcome.cancelled(context.cancel_reason)
+            # A peer released by the same commit may already have failed a
+            # journal write. The cooperative stop callback runs next turn.
+            if self._journal_error is not None:
+                return ActionOutcome.failed(self._journal_error)
         context._handler_started = True
         result = await action.handler(context, inputs)
         if isinstance(result, ActionOutcome):
