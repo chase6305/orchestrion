@@ -66,13 +66,31 @@ def check_claims(
             raise ValueError("claim exceeds capacity: " + claim.resource)
 
 
-def _capture_node(
-    node: Node, inputs: Mapping[str, Any], limit: Optional[int]
-) -> Node:
-    """Detach mutable inputs, checking the budget before Node copies them."""
+def _capture_node(node: Node, limit: Optional[int]) -> Node:
+    """Resolve input-derived metadata before looking up an action or its claims."""
+    if type(node) is not Node:
+        # A subclass can derive its action or dependencies in __post_init__.
+        # Run it once on the latest inputs, then own a plain execution definition.
+        inputs = _snapshot(node.inputs, references=True, max_bytes=limit)
+        node = replace(node, inputs=inputs)
+    owned = Node(
+        node.node_id,
+        node.action,
+        inputs=node.inputs if limit is None else {},
+        after=node.after,
+        claims=node.claims,
+        priority=node.priority,
+        timeout=node.timeout,
+        stop_timeout=node.stop_timeout,
+    )
     if limit is not None:
-        inputs = _snapshot(inputs, references=True, max_bytes=limit)
-    return replace(node, inputs=inputs)
+        # A bounded snapshot already isolates the tree. Passing it through
+        # Node.__post_init__ a second time would copy every container twice.
+        inputs = _snapshot(node.inputs, references=True, max_bytes=limit)
+        if not isinstance(inputs, dict):
+            raise TypeError("node inputs must be a mapping")
+        object.__setattr__(owned, "inputs", inputs)
+    return owned
 
 
 def compile_workflow(
@@ -91,7 +109,8 @@ def compile_workflow(
     # schema inputs. The output schemas also index forward dependencies.
     definitions = deque()
     output_schemas = {}
-    for node in workflow.nodes:
+    for original in workflow.nodes:
+        node = _capture_node(original, max_input_bytes)
         if node.node_id in output_schemas:
             raise ValueError("duplicate node ID: " + node.node_id)
         if node.action not in actions:
@@ -104,16 +123,12 @@ def compile_workflow(
         )
         check_claims(claims, resources)
         schema = action.input_schema
-        template = None
-        if schema is None:
-            node = _capture_node(node, node.inputs, max_input_bytes)
-        else:
-            template = _snapshot(node.inputs, references=True, max_bytes=max_input_bytes)
-            if next(_output_references(template), None) is not None:
-                schema.validate_template(template, is_deferred=_is_output_reference)
+        if schema is not None:
+            if next(_output_references(node.inputs), None) is not None:
+                schema.validate_template(node.inputs, is_deferred=_is_output_reference)
             else:
-                schema.validate(dict(template))
-        definitions.append((node, claims, template, action.version))
+                schema.validate(dict(node.inputs))
+        definitions.append((node, claims, action))
         output_schemas[node.node_id] = action.output_schema
 
     nodes: Dict[str, CompiledNode] = {}
@@ -121,19 +136,19 @@ def compile_workflow(
     indegree = {}
     ready = deque()
     while definitions:
-        node, claims, template, version = definitions.popleft()
+        node, claims, action = definitions.popleft()
         node_id = node.node_id
         # A schema can rewrite earlier bindings or retain the dictionary.
         # Capture the final template before deriving paths and dependencies.
-        if template is not None:
-            node = _capture_node(node, template, max_input_bytes)
+        if action.input_schema is not None:
+            node = _capture_node(node, max_input_bytes)
         references = tuple(_output_references(node.inputs)) if node.inputs else ()
         dependencies = node.after
         if references or len(dependencies) > 1:
             dependencies = tuple(
                 dict.fromkeys((*dependencies, *(ref.node_id for ref in references)))
             )
-        nodes[node_id] = CompiledNode(node, dependencies, claims, version)
+        nodes[node_id] = CompiledNode(node, dependencies, claims, action.version)
         if dependencies:
             indegree[node_id] = len(dependencies)
         else:

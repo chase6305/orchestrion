@@ -79,6 +79,11 @@ full validation immediately before dispatch. Output violations fail the producer
 with `ActionOutputError` and skip its dependants; retained JSON remains available
 for diagnosis. Optional or dynamic data still requires runtime validation.
 
+If a `Node` subclass derives its action or dependencies from mutable inputs in
+`__post_init__`, compilation refreshes those fields before selecting the action's
+schema, version and resource claims. The engine uses a plain `Node` snapshot
+from then on. The input limit also applies to defaults added by the subclass.
+
 If a custom schema rewrites an input binding, compilation captures the final
 template and rechecks the input limit, source nodes, paths and cycles before
 admission. The submission fingerprint and dispatch use the same captured

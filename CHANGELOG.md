@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Capture the current action of a workflow node subclass before checking its
+  schema, version and claims. Avoid copying bounded input trees twice while
+  preserving isolation from validators.
 - Reject invalid UTF-8 in durable identifiers and evidence before writing to
   SQLite. Escape undecodable diagnostics so they cannot prevent a result commit.
 - Isolate templates retained by input validators before computing submission

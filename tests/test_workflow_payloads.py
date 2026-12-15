@@ -231,8 +231,9 @@ def test_repeated_bindings_have_independent_copies_and_a_shared_byte_limit():
 
 
 @pytest.mark.parametrize("with_reference", [False, True])
+@pytest.mark.parametrize("limit", [None, 256])
 def test_schema_cannot_change_an_admitted_command_or_its_replay(
-    tmp_path, with_reference
+    tmp_path, with_reference, limit
 ):
     retained, calls = [], []
 
@@ -266,7 +267,9 @@ def test_schema_cannot_change_an_admitted_command_or_its_replay(
         )
         for attempt in range(2):
             with SQLiteJournal(tmp_path / "cell.db") as journal:
-                async with WorkflowEngine(actions, journal=journal) as engine:
+                async with WorkflowEngine(
+                    actions, journal=journal, max_input_bytes_per_node=limit
+                ) as engine:
                     run = engine.submit(workflow, idempotency_key="stable")
                     if not attempt:
                         retained[0]["config"]["gain"] = 999
@@ -277,6 +280,24 @@ def test_schema_cannot_change_an_admitted_command_or_its_replay(
                     assert calls == ["read", "use"]
 
     asyncio.run(scenario())
+
+
+def test_input_budget_covers_defaults_added_by_a_node_subclass():
+    class ConfiguredNode(Node):
+        def __post_init__(self):
+            super().__post_init__()
+            if self.inputs.get("load_defaults"):
+                self.inputs["extra"] = "x" * 128
+
+    async def record(context, inputs):
+        return inputs
+
+    engine = WorkflowEngine([Action("record", record)], max_input_bytes_per_node=64)
+    node = ConfiguredNode("n", "record")
+    node.inputs["load_defaults"] = True
+    with pytest.raises(PayloadLimitError):
+        engine.validate(Workflow((node,)))
+    assert node.inputs == {"load_defaults": True}
 
 
 def test_schema_expansion_is_rejected_before_admission(tmp_path):

@@ -79,6 +79,62 @@ def test_resource_and_dependency_identity_use_the_stored_text():
     assert node["inputs"]["value"]["$output"]["node_id"] == "read"
 
 
+@pytest.mark.parametrize("limit", [None, 128])
+@pytest.mark.parametrize("with_schema", [False, True])
+def test_node_subclass_selects_action_before_version_and_claims(limit, with_schema):
+    class RoutedNode(Node):
+        def __post_init__(self):
+            super().__post_init__()
+            object.__setattr__(self, "action", self.inputs["config"]["operation"])
+
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def save(context, inputs):
+            calls.append(context.node_id)
+            entered.set()
+            await asyncio.wait_for(release.wait(), 2)
+
+        routed = RoutedNode("routed", "read", {"config": {"operation": "read"}})
+        routed.inputs["config"]["operation"] = "save"
+        graph = Workflow((Node("first", "save"), routed))
+        read_schema = RequestSchema({}) if with_schema else None
+        save_schema = RequestSchema({}, allow_extra=True) if with_schema else None
+        async with WorkflowEngine(
+            [
+                Action("read", echo, version="reader", input_schema=read_schema),
+                Action(
+                    "save",
+                    save,
+                    (ResourceClaim("disk"),),
+                    version="writer",
+                    input_schema=save_schema,
+                ),
+            ],
+            [Resource("disk")],
+            max_input_bytes_per_node=limit,
+        ) as engine:
+            preview = engine.validate(graph)["nodes"][1]
+            assert preview["action"] == "save"
+            assert preview["action_version"] == "writer"
+            assert preview["claims"] == {"disk": 1}
+            run = engine.submit(graph, idempotency_key="save-both")
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                assert calls == ["first"]
+                assert run.snapshot().nodes["routed"].status is NodeStatus.READY
+                assert engine.resource_snapshot()["resources"]["disk"]["used"] == 1
+            finally:
+                release.set()
+            assert (await run.wait(1)).status is RunStatus.SUCCEEDED
+            assert calls == ["first", "routed"]
+            plain = Workflow((graph.nodes[0], Node("routed", "save", routed.inputs)))
+            assert engine.submit(plain, idempotency_key="save-both") is run
+
+    asyncio.run(scenario())
+
+
 def test_empty_node_inputs_are_isolated_and_iterable_fields_still_validate():
     inputs = {}
     claim = ResourceClaim("arm")
