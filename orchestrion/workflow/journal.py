@@ -27,6 +27,7 @@ except ImportError:
 
 _APPLICATION_ID = 0x4F524348
 _VERSION = 1
+_MAX_ROWID = (1 << 63) - 1
 _ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"), ensure_ascii=True)
 
 # Keep Python functions out of the on-disk indexes so existing v1 writers can
@@ -57,6 +58,13 @@ _RECOVERY_IDS = f"""
 def _has_reconciliation(timestamp: Any, evidence: Any) -> bool:
     """Use the same Unicode whitespace rules as confirm_quiescent()."""
     return timestamp is not None and isinstance(evidence, str) and bool(evidence.strip())
+
+
+def _history_offset(value: int, label: str) -> int:
+    """Larger cursors and offsets already cover every generated SQLite row ID."""
+    if isinstance(value, bool) or not isinstance(value, int) or int.__int__(value) < 0:
+        raise ValueError(f"{label} must be a nonnegative integer")
+    return min(int.__int__(value), _MAX_ROWID)
 
 
 def _wal_reset_fixed(version: tuple) -> bool:
@@ -140,7 +148,7 @@ class SQLiteJournal:
         if str(path) == ":memory:":
             raise ValueError("a durable journal requires a filesystem path")
         self.path = str(Path(path).expanduser().resolve())
-        self._event_limit = int.__int__(max_events_per_run)
+        self._event_limit = min(int.__int__(max_events_per_run), _MAX_ROWID)
         # Only newly admitted, active runs have a known event count. Historical
         # runs may have been written with a different retention limit.
         self._event_counts: Dict[str, int] = {}
@@ -289,17 +297,18 @@ class SQLiteJournal:
             self._trim_events(db, run_id)
 
     def _trim_events(self, db, run_id) -> None:
+        # Recovery, late checkpoints and reconciliation have no cached count.
+        order, offset = "DESC", self._event_limit
         count = self._event_counts.get(run_id)
-        if count is None:
-            # Recovery, late checkpoints and reconciliation have no cached count.
-            order, offset = "DESC", self._event_limit
-        elif count <= self._event_limit:
-            return
-        else:
-            # Walk only the evicted prefix, even when other runs' sequences
-            # interleave with this one. A single append evicts at most one row.
-            order, offset = "ASC", count - self._event_limit - 1
+        if count is not None:
+            excess = count - self._event_limit
+            if excess <= 0:
+                return
             self._event_counts[run_id] = self._event_limit
+            # Seek from the nearer end of the per-run index. A single append
+            # evicts one row even when other runs' sequences interleave.
+            if excess <= self._event_limit:
+                order, offset = "ASC", excess - 1
         db.execute(
             "DELETE FROM events WHERE run_id=? AND sequence <= ("
             "SELECT sequence FROM events WHERE run_id=? "
@@ -539,8 +548,7 @@ class SQLiteJournal:
         """Read bounded durable audit events; progress feedback stays in memory."""
         self._check_open()
         _name(run_id, "run ID")
-        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
-            raise ValueError("after must be a nonnegative integer")
+        after = _history_offset(after, "after")
         try:
             return [
                 dict(row, detail=_read_json(row["detail"]))
@@ -555,12 +563,7 @@ class SQLiteJournal:
 
     def prune_completed_runs(self, keep_last: int = 1000) -> int:
         """Delete old settled, unkeyed records, preserving all unresolved leases."""
-        if (
-            isinstance(keep_last, bool)
-            or not isinstance(keep_last, int)
-            or keep_last < 0
-        ):
-            raise ValueError("keep_last must be a nonnegative integer")
+        keep_last = _history_offset(keep_last, "keep_last")
         with self._transaction() as db:
             cursor = db.execute(
                 "DELETE FROM runs WHERE rowid IN ("

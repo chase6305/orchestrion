@@ -648,6 +648,27 @@ def test_rolled_back_event_does_not_evict_a_committed_event(tmp_path):
     asyncio.run(scenario())
 
 
+def test_history_limits_beyond_sqlite_row_ids_preserve_reconciliation(tmp_path):
+    async def lost(context, inputs):
+        raise ExecutionUncertain("lost acknowledgement")
+
+    async def scenario():
+        limit = 1 << 64
+        with SQLiteJournal(tmp_path / "cell.db", max_events_per_run=limit) as journal:
+            async with WorkflowEngine(
+                [Action("lost", lost)], journal=journal
+            ) as engine:
+                run = engine.submit(Workflow((Node("n", "lost"),)))
+                assert (await run.wait(1)).status == RunStatus.NEEDS_ATTENTION
+                engine.confirm_quiescent(run.operation_id("n"), evidence="stopped")
+                assert journal.events(run.run_id)[-1]["kind"] == "reconciled"
+                assert journal.events(run.run_id, after=limit) == []
+                assert journal.prune_completed_runs(limit) == 0
+                assert journal.prune_completed_runs(0) == 1
+
+    asyncio.run(scenario())
+
+
 def test_unrelated_and_future_schema_databases_are_rejected_without_modification(
     tmp_path,
 ):
