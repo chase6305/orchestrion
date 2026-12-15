@@ -339,6 +339,12 @@ success. Choose a size you can reconcile after an interruption. Leave
 `result_batch_size=1` for immediate independent result commits. The setting
 does not affect submission identity or how another process reads the file.
 
+For example, suppose four independent operations have been dispatched and
+the group size is two. A and B commit together. C succeeds, then the process
+exits during D before the next flush. Recovery keeps the results of A and B
+and marks C and D `UNKNOWN`. If D had committed a checkpoint before the exit,
+that write would have flushed C first. Only D would need reconciliation.
+
 Use a local filesystem and one journal/engine per device domain. The journal
 holds an exclusive lifetime lock; retain its `.owner` sidecar while alive and do
 not inherit connections across `fork`. Automatic journal mode uses WAL/FULL on

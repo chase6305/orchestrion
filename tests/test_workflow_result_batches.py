@@ -3,6 +3,8 @@
 import asyncio
 import math
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 
 import pytest
@@ -109,6 +111,71 @@ def test_partial_batch_does_not_wait_for_a_slow_peer(tmp_path, checkpoint):
                 assert (await run.wait(2)).status == RunStatus.SUCCEEDED
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_hard_exit_keeps_claims_for_every_uncommitted_result(tmp_path, checkpoint):
+    """A checkpoint in d must commit c first. The first pair is already durable."""
+    path = tmp_path / "cell.db"
+    script = """
+import asyncio, os, sys
+from orchestrion.workflow import (
+    Action, Node, Resource, ResourceClaim, SQLiteJournal, Workflow, WorkflowEngine,
+)
+
+async def step(context, inputs):
+    if context.node_id == "d":
+        if sys.argv[2] == "checkpoint":
+            context.checkpoint({"ticket": "accepted"})
+        os._exit(73)
+    return context.node_id
+
+async def main():
+    action = Action("step", step, (ResourceClaim("arm"),))
+    graph = Workflow(tuple(Node(name, "step") for name in "abcd"))
+    resources = [Resource("arm", 4)]
+    with SQLiteJournal(sys.argv[1], result_batch_size=2) as journal:
+        async with WorkflowEngine([action], resources, journal=journal) as engine:
+            await engine.submit(graph, idempotency_key="cycle").wait(3)
+
+asyncio.run(main())
+"""
+    stage = "checkpoint" if checkpoint else "exit"
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(path), stage],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert child.returncode == 73, child.stderr
+
+    async def recover():
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [], [Resource("arm", 4)], journal=journal
+            ) as engine:
+                run = engine.get_run_by_key("cycle")
+                result = await run.wait(1)
+                assert result.status is RunStatus.NEEDS_ATTENTION
+                assert list(result.nodes) == list("abcd")
+                pending = "d" if checkpoint else "cd"
+                for name, node in result.nodes.items():
+                    if name in pending:
+                        assert node.status is NodeStatus.UNKNOWN
+                    else:
+                        assert node.status is NodeStatus.SUCCEEDED
+                        assert node.output == name
+                assert result.nodes["d"].checkpoint == (
+                    {"ticket": "accepted"} if checkpoint else None
+                )
+                snapshot = engine.resource_snapshot()
+                assert snapshot["resources"]["arm"]["used"] == len(pending)
+                assert set(snapshot["quarantined"]) == {
+                    run.operation_id(name) for name in pending
+                }
+                assert engine.prune_idempotency_keys(0) == 0
+
+    asyncio.run(recover())
 
 
 @pytest.mark.parametrize("size", [2, 8])
