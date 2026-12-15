@@ -274,7 +274,7 @@ def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
 
     async def create():
         async def checkpoint(context, inputs):
-            context.checkpoint({"ticket": context.operation_id})
+            context.checkpoint({"ticket": context.operation_id, "pose": [[0.5]]})
             return inputs
 
         with SQLiteJournal(path) as journal:
@@ -327,8 +327,14 @@ def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
                 run = engine.get_run_by_key("m")
                 newest = run.snapshot()
                 assert list(newest.nodes) == ["z", "a"]
+                assert newest.nodes == run._results
+                assert newest.nodes["z"] is not run._results["z"]
                 assert newest.nodes["z"].output == {"key": "m"}
-                assert newest.nodes["z"].output == {"key": "m"}
+                newest.nodes["z"].checkpoint["pose"][0].clear()
+                assert (await run.wait(1)).nodes["z"].checkpoint == {
+                    "ticket": run.operation_id("z"),
+                    "pose": [[0.5]],
+                }
                 assert [(e.node_id, e.sequence, e.kind) for e in run.events()] == [
                     ("a", 2, "recovered")
                 ]
@@ -385,6 +391,8 @@ def test_recovered_event_window_shares_its_cursor_with_reconciliations(tmp_path,
                             assert engine.prune_idempotency_keys(0) == 0
                         expected.append((name, "reconciled", {"evidence": name}))
                         events = run.events()
+                        assert events[-1] == run._events[-1]
+                        assert events[-1] is not run._events[-1]
                         history = [(i, *entry) for i, entry in enumerate(expected, 1)]
                         assert [
                             (e.sequence, e.node_id, e.kind, e.detail) for e in events

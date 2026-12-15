@@ -185,6 +185,26 @@ def _snapshot(
     return visit(value)
 
 
+def _copy_payload(value: Any) -> Any:
+    """Copy engine-owned JSON for readers without rebuilding a cycle tracker.
+
+    Only _snapshot and the journal decoder supply these trees. Keep scalar
+    validation for older journals that may contain a nonfinite number.
+    """
+    if value is None:
+        return None
+    if type(value) is dict:
+        result = {}
+        for key, child in value.items():
+            result[key] = _copy_payload(child)
+        return result
+    if type(value) is list:
+        return [_copy_payload(child) for child in value]
+    if type(value) is float and math.isfinite(value):
+        return value
+    return _snapshot(value)
+
+
 class FailurePolicy(str, Enum):
     FAIL_FAST = "fail_fast"
     CONTINUE_INDEPENDENT = "continue_independent"
@@ -357,6 +377,20 @@ class NodeResult:
     checkpoint: Any = None
     action_version: Optional[str] = None
 
+    def _copy(self) -> "NodeResult":
+        return NodeResult(
+            node_id=self.node_id,
+            action=self.action,
+            status=self.status,
+            output=_copy_payload(self.output),
+            error=self.error,
+            started_at=self.started_at,
+            finished_at=self.finished_at,
+            feedback_dropped=self.feedback_dropped,
+            checkpoint=_copy_payload(self.checkpoint),
+            action_version=self.action_version,
+        )
+
 
 @dataclass(frozen=True)
 class RunResult:
@@ -374,6 +408,17 @@ class WorkflowEvent:
     status: NodeStatus
     timestamp: float
     detail: Any = None
+
+    def _copy(self) -> "WorkflowEvent":
+        return WorkflowEvent(
+            self.sequence,
+            self.run_id,
+            self.node_id,
+            self.kind,
+            self.status,
+            self.timestamp,
+            _copy_payload(self.detail),
+        )
 
 
 class ActionCancelled(Exception):

@@ -23,7 +23,6 @@ from .model import (
     _name,
     _nonnegative_int,
     _operation_id,
-    _snapshot,
     _timeout,
 )
 from .ready_queue import ReadyEntry
@@ -139,16 +138,7 @@ class WorkflowRun:
 
     def snapshot(self) -> RunResult:
         """Return a defensive snapshot; terminal UNKNOWN is not a stop confirmation."""
-        # Result metadata is immutable. Copy only the JSON payloads instead of
-        # reconstructing every field and enum through generic deepcopy machinery.
-        results = {
-            node_id: replace(
-                result,
-                output=_snapshot(result.output),
-                checkpoint=_snapshot(result.checkpoint),
-            )
-            for node_id, result in self._results.items()
-        }
+        results = {key: node._copy() for key, node in self._results.items()}
         return RunResult(self.run_id, self._status, results)
 
     def explain(self, node_id: str) -> Dict[str, Any]:
@@ -176,9 +166,7 @@ class WorkflowRun:
                     break
                 recent_events.append(event)
             selected_events = reversed(recent_events)
-        return recovered + tuple(
-            replace(event, detail=_snapshot(event.detail)) for event in selected_events
-        )
+        return recovered + tuple(event._copy() for event in selected_events)
 
     def _recovered_events(self, after: int) -> Tuple[WorkflowEvent, ...]:
         """Later reconciliations evict recovered events from the same window."""
