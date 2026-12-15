@@ -2,8 +2,10 @@
 
 import asyncio
 import gc
+import json
 import weakref
 from dataclasses import replace
+from hashlib import sha256
 
 import pytest
 
@@ -20,6 +22,7 @@ from orchestrion.workflow import (
     WorkflowEngine,
     WorkflowRun,
 )
+from orchestrion.workflow.compiler import submission_fingerprint
 
 
 async def echo(context, inputs):
@@ -218,6 +221,49 @@ def test_fingerprint_uses_copied_inputs_and_normalized_claims():
             assert (await run.wait(1)).nodes["n"].output == {"a": [1], "b": 2}
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("count", [1, 16, 17, 32, 33])
+def test_fingerprint_matches_v1_json_across_node_batches(count):
+    engine = WorkflowEngine(
+        [Action("echo", echo, (ResourceClaim("arm"),), version="v1")],
+        [Resource("arm")],
+    )
+    nodes, rows = [], []
+    for index in range(count):
+        previous = str(index - 1)
+        ref = OutputRef(previous, ("目标", 0)) if index else None
+        nodes.append(
+            Node(
+                str(index),
+                "echo",
+                {"目标": [-0.0, True], "from": ref},
+                priority=index,
+                timeout=2,
+                stop_timeout=0.5,
+            )
+        )
+        # The original writer hashed this entire JSON array in a single call.
+        source = ["reference", previous, ["目标", 0]] if index else ["value", None]
+        target = ["array", [["value", -0.0], ["value", True]]]
+        inputs = ["object", [["from", source], ["目标", target]]]
+        rows.append(
+            [
+                str(index),
+                "echo",
+                "v1",
+                inputs,
+                [previous] if index else [],
+                [["arm", 1]],
+                index,
+                2,
+                0.5,
+            ]
+        )
+    workflow = Workflow(tuple(nodes), timeout=45)
+    original = json.dumps(["fail_fast", 45, rows], separators=(",", ":"))
+    actual = submission_fingerprint(workflow, engine._compile(workflow))
+    assert actual == sha256(original.encode("ascii")).hexdigest()
 
 
 @pytest.mark.parametrize("outcome", ["failed", "cancelled", "timed_out"])

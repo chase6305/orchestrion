@@ -203,6 +203,11 @@ execution snapshots raise `ValueError`. Validation happens before reserving a
 key; replay does not restart deadlines. Retrieve handles with
 `engine.get_run_by_key(key)`.
 
+Fingerprinting encodes a few nodes at a time in compiled order. This reduces
+temporary allocations for large graphs and preserves version 1 submission
+keys and nested workflow versions. A single large input still contributes its
+full encoded size.
+
 Admission rechecks closure and active-run capacity after preparing inputs, since
 custom validation can invoke lifecycle APIs or submit other work. Failed initial
 queue preparation rolls back admission and its key. If a task factory fails after

@@ -3,7 +3,7 @@
 from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from json import dumps
+from json import JSONEncoder
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from orchestrion.schema import CommandValidationError
@@ -234,43 +234,59 @@ def describe_inputs(value: Any) -> Any:
     return value
 
 
+_FINGERPRINT_ENCODER = JSONEncoder(allow_nan=False, separators=(",", ":"))
+_FINGERPRINT_BATCH_SIZE = 16
+
+
+def _tag_input(value: Any) -> tuple:
+    """Distinguish references from literal preview-shaped JSON in the digest."""
+    if type(value) is dict:
+        return ("object", [(key, _tag_input(value[key])) for key in sorted(value)])
+    if type(value) is list:
+        return ("array", [_tag_input(child) for child in value])
+    if isinstance(value, OutputRef):
+        return ("reference", value.node_id, value.path)
+    return ("value", value)
+
+
+def _fingerprint_node(item: CompiledNode) -> tuple:
+    node = item.node
+    return (
+        node.node_id,
+        node.action,
+        item.action_version,
+        _tag_input(node.inputs) if node.inputs else ("object", ()),
+        sorted(item.dependencies) if len(item.dependencies) > 1 else item.dependencies,
+        [(claim.resource, claim.units) for claim in item.claims] if item.claims else (),
+        node.priority,
+        node.timeout,
+        node.stop_timeout,
+    )
+
+
+def _fingerprint_bytes(value: Any) -> bytes:
+    return _FINGERPRINT_ENCODER.encode(value).encode("ascii")
+
+
 def submission_fingerprint(
     workflow: Workflow, compiled: Tuple[CompiledNode, ...]
 ) -> str:
-    """Identify the execution snapshot without retaining potentially large inputs.
+    """Hash the v1 JSON definition in FIFO order, tagging one batch at a time."""
+    header = (workflow.failure_policy.value, workflow.timeout)
+    size = _FINGERPRINT_BATCH_SIZE
+    if len(compiled) <= size:
+        definition = (*header, [_fingerprint_node(item) for item in compiled])
+        return sha256(_fingerprint_bytes(definition)).hexdigest()
 
-    Type tags distinguish output references from literal preview-shaped JSON.
-    Node order matters because it determines FIFO admission among equal priorities.
-    """
-
-    def encode(value):
-        if isinstance(value, OutputRef):
-            return ["reference", value.node_id, list(value.path)]
-        if isinstance(value, dict):
-            return ["object", [[key, encode(value[key])] for key in sorted(value)]]
-        if isinstance(value, list):
-            return ["array", [encode(child) for child in value]]
-        return ["value", value]
-
-    definition = [
-        workflow.failure_policy.value,
-        workflow.timeout,
-        [
-            [
-                item.node.node_id,
-                item.node.action,
-                item.action_version,
-                encode(item.node.inputs),
-                sorted(item.dependencies),
-                [(claim.resource, claim.units) for claim in item.claims],
-                item.node.priority,
-                item.node.timeout,
-                item.node.stop_timeout,
-            ]
-            for item in compiled
-        ],
-    ]
-    encoded = dumps(
-        definition, ensure_ascii=True, allow_nan=False, separators=(",", ":")
-    )
-    return sha256(encoded.encode("ascii")).hexdigest()
+    # Preserve the exact [policy,timeout,[node,...]] bytes of existing keys.
+    # Omit the header's closing bracket and each batch's outer brackets.
+    digest = sha256(_fingerprint_bytes(header)[:-1])
+    digest.update(b",[")
+    for start in range(0, len(compiled), size):
+        if start:
+            digest.update(b",")
+        batch = compiled[start : start + size]
+        encoded = _fingerprint_bytes([_fingerprint_node(item) for item in batch])
+        digest.update(memoryview(encoded)[1:-1])
+    digest.update(b"]]")
+    return digest.hexdigest()
