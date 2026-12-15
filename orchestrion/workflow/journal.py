@@ -46,7 +46,7 @@ _RECOVERY_IDS = f"""
             SELECT 1 FROM nodes WHERE nodes.run_id=runs.run_id AND status='unknown'
         )
     )
-    UNION ALL
+    UNION
     SELECT run_id FROM nodes
     WHERE ({_TRACKED_NODE}) AND (
         lease_active<>0 OR status<>'unknown'
@@ -187,17 +187,7 @@ class SQLiteJournal:
             self.synchronous = self._db.execute("PRAGMA synchronous").fetchone()[0]
             if self.synchronous != (2 if mode == "wal" else 3):
                 raise JournalError("SQLite cannot enable durable synchronization")
-            # Version 1 journals can acquire these indexes without rewriting
-            # their data. Install them only after verifying ownership and mode.
-            with self._transaction() as db:
-                db.execute(
-                    "CREATE INDEX IF NOT EXISTS recovery_runs ON runs(run_id) "
-                    f"WHERE {_TRACKED_RUN}"
-                )
-                db.execute(
-                    "CREATE INDEX IF NOT EXISTS recovery_nodes ON nodes(run_id) "
-                    f"WHERE {_TRACKED_NODE}"
-                )
+            self._ensure_recovery_indexes()
         except (OSError, sqlite3.Error, JournalError) as exc:
             if self._db is not None:
                 self._db.close()
@@ -212,12 +202,12 @@ class SQLiteJournal:
     def _initialize(self) -> None:
         app = self._db.execute("PRAGMA application_id").fetchone()[0]
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
-        tables = self._db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ).fetchall()
         if app == _APPLICATION_ID and version == _VERSION:
             return
-        if app or version or tables:
+        table = self._db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table'"
+        ).fetchone()
+        if app or version or table:
             raise JournalError("unsupported or unrelated journal database")
         with self._transaction() as db:
             db.execute(
@@ -246,6 +236,24 @@ class SQLiteJournal:
             db.execute("CREATE INDEX events_run ON events(run_id, sequence)")
             db.execute("PRAGMA application_id={}".format(_APPLICATION_ID))
             db.execute("PRAGMA user_version={}".format(_VERSION))
+
+    def _ensure_recovery_indexes(self) -> None:
+        """Upgrade v1 journals once, after verifying ownership and mode."""
+        count = self._db.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' "
+            "AND name IN ('recovery_runs', 'recovery_nodes')"
+        ).fetchone()[0]
+        if count == 2:
+            return
+        with self._transaction() as db:
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS recovery_runs ON runs(run_id) "
+                f"WHERE {_TRACKED_RUN}"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS recovery_nodes ON nodes(run_id) "
+                f"WHERE {_TRACKED_NODE}"
+            )
 
     @property
     def closed(self) -> bool:
@@ -454,16 +462,22 @@ class SQLiteJournal:
     def _read_runs(self, run_id: Optional[str] = None) -> list:
         """Read headers and nodes in insertion order with two indexed queries."""
         if run_id is None:
+            # Keep orphaned leases visible even if there are no run headers.
+            headers = self._db.execute(
+                f"SELECT runs.* FROM ({_RECOVERY_IDS}) AS required "
+                "LEFT JOIN runs ON runs.run_id=required.run_id ORDER BY runs.rowid"
+            )
             predicate, params = f"run_id IN ({_RECOVERY_IDS})", ()
         else:
+            headers = self._db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,))
             predicate, params = "run_id=?", (run_id,)
         records = {}
-        for row in self._db.execute(
-            f"SELECT * FROM runs WHERE {predicate} ORDER BY rowid", params
-        ):
+        for row in headers:
+            if row["run_id"] is None:
+                raise JournalError("durable operation is missing its run")
             _name(row["run_id"], "run ID")
             records[row["run_id"]] = dict(row, nodes=[])
-        if not records and run_id is not None:
+        if not records:
             return []
         # Sort only integer row IDs, not potentially large output/checkpoint
         # payloads. Node IDs need not be in lexical order within a workflow.

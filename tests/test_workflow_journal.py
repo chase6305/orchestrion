@@ -498,7 +498,8 @@ def test_recovery_refuses_missing_or_insufficient_resource_configuration(tmp_pat
     asyncio.run(scenario())
 
 
-def test_unknown_unkeyed_operation_is_restored_and_cannot_be_pruned(tmp_path):
+@pytest.mark.parametrize("claims", [(), (ResourceClaim("arm"),)])
+def test_unknown_unkeyed_operation_is_restored_and_cannot_be_pruned(tmp_path, claims):
     path = tmp_path / "cell.db"
 
     async def first():
@@ -507,7 +508,7 @@ def test_unknown_unkeyed_operation_is_restored_and_cannot_be_pruned(tmp_path):
 
         with SQLiteJournal(path) as journal:
             async with WorkflowEngine(
-                [Action("lost", lost, (ResourceClaim("arm"),))],
+                [Action("lost", lost, claims)],
                 [Resource("arm")],
                 journal=journal,
             ) as engine:
