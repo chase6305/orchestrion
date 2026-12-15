@@ -1769,7 +1769,18 @@ def test_fault_mid_graph_stop_rolls_back_entire_durable_transition(tmp_path, sto
     [
         ("UPDATE nodes SET status='running', lease_active=0", "missing its lease"),
         ("UPDATE nodes SET lease_active=0", "no reconciliation evidence"),
+        ("UPDATE nodes SET lease_active=2", "invalid lease flag"),
         ("UPDATE nodes SET claims='[]'", "invalid resource claims"),
+        (
+            "UPDATE nodes SET lease_active=0, reconciled_at='?', "
+            "reconciliation_evidence='idle'",
+            "no reconciliation evidence",
+        ),
+        (
+            "UPDATE nodes SET lease_active=0, reconciled_at=1e999, "
+            "reconciliation_evidence='idle'",
+            "no reconciliation evidence",
+        ),
         (
             "UPDATE nodes SET lease_active=0, reconciled_at=1, "
             "reconciliation_evidence=char(9,8194,13)",

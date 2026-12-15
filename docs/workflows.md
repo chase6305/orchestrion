@@ -264,8 +264,8 @@ the limit on reopen takes effect for a run when its next event commits.
 Engine key pruning commits to disk. `journal.prune_completed_runs(keep_last=...)`
 retains the newest eligible runs by submission order. It only removes completed
 unkeyed history and preserves unresolved operations, including unknown outcomes
-without valid reconciliation evidence. SQLite may reuse the freed pages without
-shrinking the database file.
+without both a finite reconciliation timestamp and nonblank evidence. SQLite
+may reuse the freed pages without shrinking the database file.
 
 For ticket devices, implement async `OperationBackend.submit/query/cancel` and
 bind `TicketAction(backend)` as the action handler. It sends

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
 import weakref
@@ -65,8 +66,13 @@ _RECOVERY_IDS = f"""
 
 
 def _has_reconciliation(timestamp: Any, evidence: Any) -> bool:
-    """Use the same Unicode whitespace rules as confirm_quiescent()."""
-    return timestamp is not None and isinstance(evidence, str) and bool(evidence.strip())
+    """Require a finite recorded time and the same text as confirm_quiescent()."""
+    return (
+        isinstance(timestamp, (int, float))
+        and math.isfinite(timestamp)
+        and isinstance(evidence, str)
+        and bool(evidence.strip())
+    )
 
 
 def _history_offset(value: int, label: str) -> int:
@@ -531,6 +537,8 @@ class SQLiteJournal:
             node["output"] = _read_json(node["output"])
             node["claims"] = _read_json(node["claims"])
             node["checkpoint"] = _read_json(node["checkpoint"])
+            if node["lease_active"] not in (0, 1):
+                raise JournalError("durable operation has an invalid lease flag")
             node["lease_active"] = bool(node["lease_active"])
             # Recovery consumes each decoded row immediately. Public reads
             # still return independent dictionaries with all audit fields.
