@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Capture dynamic output paths before admission and bind outputs directly
+  into the bounded input copy. Stop at the first oversized binding.
 - Hash workflow submissions in small batches. Existing durable fingerprints
   and nested workflow versions remain compatible.
 - Look up unkeyed history directly during SQLite pruning. Use the recovery

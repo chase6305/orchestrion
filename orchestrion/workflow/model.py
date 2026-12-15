@@ -193,6 +193,10 @@ def _snapshot(
                 scalar(item)
             return item
         if (references or resolve is not None) and isinstance(item, OutputRef):
+            if type(item) is not OutputRef:
+                # Subclasses may derive a field from mutable SDK state. Use
+                # the same node and path for validation, hashing and dispatch.
+                item = OutputRef(item.node_id, item.path)
             if resolve is not None:
                 # Only the template may contain bindings. Visit the selected
                 # output as ordinary data, charging the same running budget.

@@ -428,6 +428,35 @@ def test_async_limits_capture_base_integers_before_comparing_or_charging(field):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("limit", [None, 128])
+def test_submission_keeps_the_captured_path_of_a_dynamic_reference(limit):
+    path = ["first"]
+
+    class CurrentField(OutputRef):
+        def __getattribute__(self, name):
+            if name == "path":
+                return tuple(path)
+            return super().__getattribute__(name)
+
+    async def scenario():
+        source = Node("read", "echo", {"first": 1, "second": 2})
+        target = Node("use", "echo")
+        target.inputs["value"] = CurrentField("read")
+        graph = Workflow((source, target))
+        async with WorkflowEngine(
+            [Action("echo", echo)], max_input_bytes_per_node=limit
+        ) as engine:
+            run = engine.submit(graph, idempotency_key="captured")
+            path[0] = "second"
+            assert (await run.wait(1)).nodes["use"].output == {"value": 1}
+            with pytest.raises(ValueError, match="different workflow"):
+                engine.submit(graph, idempotency_key="captured")
+            target.inputs["value"] = OutputRef("read", ("first",))
+            assert engine.submit(graph, idempotency_key="captured") is run
+
+    asyncio.run(scenario())
+
+
 def test_schema_mutated_output_reference_is_rechecked_before_admission():
     class MutatingSchema(RequestSchema):
         def validate_template(self, values, *, is_deferred):

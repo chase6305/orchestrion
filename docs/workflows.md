@@ -91,7 +91,9 @@ bindings. Editing a dictionary retained by the schema after submission cannot
 change the admitted command.
 
 JSON field names and `OutputRef` paths use plain strings and nonnegative integer
-indices. The engine treats a UTF-16 surrogate pair in JSON text or a resource
+indices. A template snapshot converts an `OutputRef` subclass to a plain
+reference. Later changes to a dynamic path cannot redirect a submitted command.
+The engine treats a UTF-16 surrogate pair in JSON text or a resource
 name as the corresponding Unicode character, matching the JSON decoder. This
 keeps inputs, results and checkpoints consistent across replay. Two keys that
 encode to the same field name are rejected. Reading an older record with
