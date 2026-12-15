@@ -58,6 +58,34 @@ def test_json_aliases_cannot_overwrite_a_field_or_hide_a_claim():
         WorkflowEngine([], [Resource(pair), Resource(symbol)])
 
 
+def test_json_text_matches_live_commands_checkpoints_and_keyed_replay(tmp_path):
+    pair, symbol = "\ud83d\udcf7", "\U0001f4f7"
+    calls = []
+
+    async def capture(context, inputs):
+        calls.append(inputs)
+        context.checkpoint({"text": [pair, "\ud800"]})
+        return pair
+
+    async def scenario():
+        for text in (pair, symbol):
+            with SQLiteJournal(tmp_path / "cell.db") as journal:
+                async with WorkflowEngine(
+                    [Action("capture", capture)], journal=journal
+                ) as engine:
+                    graph = Workflow((Node("n", "capture", {"text": text}),))
+                    run = engine.submit(graph, idempotency_key="once")
+                    result = (await run.wait(1)).nodes["n"]
+                    stored = journal.get_run(run.run_id)["nodes"][0]
+                    assert result.output == stored["output"] == symbol
+                    assert result.checkpoint == stored["checkpoint"] == {
+                        "text": [symbol, "\ud800"]
+                    }
+        assert calls == [{"text": symbol}]
+
+    asyncio.run(scenario())
+
+
 def test_output_paths_and_fields_match_the_durable_submission(tmp_path):
     class Field(str):
         def __hash__(self):

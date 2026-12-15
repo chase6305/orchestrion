@@ -663,8 +663,14 @@ def test_invalid_remote_ticket_cannot_finish_another_operation(update):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("case", ["submitted", "observed", "matching", "blank"])
+@pytest.mark.parametrize(
+    "case", ["submitted", "observed", "matching", "blank", "pair", "unicode"]
+)
 def test_sdk_ticket_identity_agrees_with_the_durable_checkpoint(tmp_path, case):
+    valid = case not in ("blank", "pair")
+    matching = case in ("matching", "unicode")
+    expected_ticket = "设备-\U0001f4f7" if case == "unicode" else "remote-42"
+
     class Ticket(str):
         def __str__(self):
             return "display"
@@ -683,12 +689,14 @@ def test_sdk_ticket_identity_agrees_with_the_durable_checkpoint(tmp_path, case):
             ticket = await super().submit(operation_id, inputs)
             if case == "blank":
                 return Ticket("  ")
-            return ticket if case == "observed" else Ticket(ticket)
+            if case == "pair":
+                return Ticket("设备-\ud83d\udcf7")
+            return ticket if case == "observed" else Ticket(expected_ticket)
 
         async def query(self, ticket):
             self.queries += 1
             self.last_ticket = ticket
-            reply = ticket if case == "matching" else "another"
+            reply = ticket if matching else "another"
             if case == "observed":
                 reply = Ticket(reply)
             return OperationUpdate(reply, OperationStatus.SUCCEEDED)
@@ -698,9 +706,7 @@ def test_sdk_ticket_identity_agrees_with_the_durable_checkpoint(tmp_path, case):
         backend = Backend()
         resources = [Resource("tool")]
         remote = Action("remote", TicketAction(backend), (ResourceClaim("tool"),))
-        expected = (
-            RunStatus.SUCCEEDED if case == "matching" else RunStatus.NEEDS_ATTENTION
-        )
+        expected = RunStatus.SUCCEEDED if matching else RunStatus.NEEDS_ATTENTION
         with SQLiteJournal(path) as journal:
             async with WorkflowEngine([remote], resources, journal=journal) as engine:
                 run = engine.submit(
@@ -708,22 +714,22 @@ def test_sdk_ticket_identity_agrees_with_the_durable_checkpoint(tmp_path, case):
                 )
                 result = await run.wait(2)
                 assert result.status == expected
-                assert backend.queries == int(case != "blank")
-                if case == "blank":
+                assert backend.queries == int(valid)
+                if not valid:
                     assert result.nodes["n"].checkpoint is None
                 else:
                     assert type(backend.last_ticket) is str
-                    assert backend.last_ticket == "remote-42"
+                    assert backend.last_ticket == expected_ticket
                     assert type(result.nodes["n"].checkpoint["ticket"]) is str
-                    assert result.nodes["n"].checkpoint["ticket"] == "remote-42"
-                    if case != "matching":
+                    assert result.nodes["n"].checkpoint["ticket"] == expected_ticket
+                    if not matching:
                         assert "mismatched ticket" in result.nodes["n"].error
 
         with SQLiteJournal(path) as journal:
             async with WorkflowEngine([], resources, journal=journal) as engine:
                 assert (await engine.get_run_by_key("once").wait(1)) == result
                 used = engine.resource_snapshot()["resources"]["tool"]["used"]
-                assert used == int(case != "matching")
+                assert used == int(not matching)
                 assert len(backend.submissions) == 1
 
     asyncio.run(scenario())

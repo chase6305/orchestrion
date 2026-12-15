@@ -86,8 +86,9 @@ bindings. Editing a dictionary retained by the schema after submission cannot
 change the admitted command.
 
 JSON field names and `OutputRef` paths use plain strings and nonnegative integer
-indices. The engine treats a UTF-16 surrogate pair in a field or resource name
-as the corresponding Unicode character, matching the JSON decoder. Two keys that
+indices. The engine treats a UTF-16 surrogate pair in JSON text or a resource
+name as the corresponding Unicode character, matching the JSON decoder. This
+keeps inputs, results and checkpoints consistent across replay. Two keys that
 encode to the same field name are rejected. Reading an older record with
 duplicate fields raises `JournalError` because the original value is ambiguous.
 
@@ -329,8 +330,11 @@ bind `TicketAction(backend)` as the action handler. It sends
 `context.checkpoint()` and polls for final results. Submit is never retried
 automatically. Lost submit responses, unavailable results and missing stop
 confirmation become `UNKNOWN`. Tickets use the same plain text for checkpoints,
-queries, cancellation and receipt matching. A blank ticket or a final receipt
-for a different ticket cannot release the lease. The engine reads action and
+queries, cancellation and receipt matching. An opaque ticket must survive JSON
+encoding and decoding unchanged. A blank ticket or a literal pair of surrogate
+code points leaves the operation `UNKNOWN` without a checkpoint or query.
+Normal Unicode characters are valid. A receipt for a different ticket cannot
+release the lease. The engine reads action and
 operation status labels as plain text before looking up the corresponding enum.
 An SDK's custom equality check cannot turn `unknown` into `succeeded`.
 Error messages retain their underlying text across journal writes.

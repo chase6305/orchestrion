@@ -12,15 +12,16 @@ from urllib.parse import quote
 _SURROGATE_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
 
 
-def _json_key(value: str) -> str:
-    """Use the same field name for dictionary lookup and durable JSON."""
-    if type(value) is not str:
-        value = str.__str__(value)
-    # A literal pair of surrogate code points and the corresponding Unicode
-    # character have identical ASCII JSON encodings. Keep lone surrogates.
-    if not value.isascii() and _SURROGATE_PAIR.search(value):
+def _json_text(value: str) -> str:
+    """Match JSON decoding of surrogate pairs while preserving lone surrogates."""
+    if not str.isascii(value) and _SURROGATE_PAIR.search(value):
         return loads(encode_basestring_ascii(value))
     return value
+
+
+def _json_key(value: str) -> str:
+    """Use the same field name for dictionary lookup and durable JSON."""
+    return _json_text(value if type(value) is str else str.__str__(value))
 
 
 def _name(value: str, label: str) -> str:
@@ -127,8 +128,11 @@ def _snapshot(
     value: Any, *, references: bool = False, max_bytes: Optional[int] = None
 ) -> Any:
     """Copy finite JSON without deepcopy hooks; reject cycles and nonfinite data."""
-    if max_bytes is None and (value is None or isinstance(value, (str, bool, int))):
-        return value
+    if max_bytes is None:
+        if value is None or isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            return _json_text(value)
     ancestors = set()
 
     if max_bytes is not None:
@@ -169,10 +173,14 @@ def _snapshot(
                 charge(len(float.__repr__(item)))
 
     def visit(item: Any) -> Any:
-        if item is None or isinstance(item, (str, bool, int)):
+        if item is None or isinstance(item, int):
             if max_bytes is not None:
                 scalar(item)
             return item
+        if isinstance(item, str):
+            if max_bytes is not None:
+                scalar(item)
+            return _json_text(item)
         if isinstance(item, float) and math.isfinite(item):
             if max_bytes is not None:
                 scalar(item)
@@ -239,6 +247,8 @@ def _copy_payload(value: Any) -> Any:
         return result
     if type(value) is list:
         return [_copy_payload(child) for child in value]
+    if isinstance(value, (str, int)):
+        return value
     if type(value) is float and math.isfinite(value):
         return value
     return _snapshot(value)

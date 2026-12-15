@@ -18,6 +18,7 @@ from .async_tools import (
     task_result,
 )
 from .model import (
+    _SURROGATE_PAIR,
     ActionOutcome,
     ExecutionUncertain,
     _error_message,
@@ -215,6 +216,12 @@ class TicketAction:
             ticket = _name(ticket, "operation ticket")
         except ValueError:
             return ActionOutcome.unknown("device returned an invalid operation ticket")
+        # A literal pair of surrogate code points decodes as one character.
+        # Never query or store a different opaque identifier after a restart.
+        if _SURROGATE_PAIR.search(ticket):
+            return ActionOutcome.unknown(
+                "operation ticket cannot round-trip through JSON"
+            )
 
         try:
             context.checkpoint({"ticket": ticket, "operation_id": context.operation_id})

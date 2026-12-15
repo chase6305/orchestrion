@@ -9,9 +9,9 @@
 - Use plain SDK tickets, status labels and error text for remote confirmations
   and journal records. Ignore custom string comparisons that could release the
   wrong lease or treat an unknown outcome as a success.
-- Match resource names, references and JSON fields by their stored text. Reject
-  duplicate JSON keys before they can hide occupied capacity or change a result
-  on restart.
+- Match resource names, references and JSON text across replay. Reject duplicate
+  JSON keys before they can hide occupied capacity or change a result on restart.
+  Keep an operation unknown if JSON decoding would change its device ticket.
 - Recover interrupted nodes together by run and prior state, with one completion
   timestamp per group. Keep only outstanding lease information in memory for
   restored unkeyed runs. Allow completed unkeyed handles to be collected once
