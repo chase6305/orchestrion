@@ -82,6 +82,12 @@ for diagnosis. Optional or dynamic data still requires runtime validation.
 If a custom schema rewrites an input binding, compilation derives dependencies
 from the final template and checks source nodes, paths and cycles before admission.
 
+JSON field names and `OutputRef` paths use plain strings and nonnegative integer
+indices. The engine treats a UTF-16 surrogate pair in a field or resource name
+as the corresponding Unicode character, matching the JSON decoder. Two keys that
+encode to the same field name are rejected. Reading an older record with
+duplicate fields raises `JournalError` because the original value is ambiguous.
+
 Optional engine limits `max_input_bytes_per_node`, `max_output_bytes_per_node`
 and `max_feedback_bytes_per_report` measure compact ASCII JSON. Inputs are checked
 before admission and again after schema validation of resolved bindings. Final
@@ -204,9 +210,9 @@ participate in submission identity; handler implementations are not hashed.
 The engine uses the underlying text of string subclasses for submission keys,
 node IDs and references, resource names, action names and versions, and
 reconciliation evidence. A custom SQLite adapter on a subclass can no longer
-change these values on disk. If an
-older writer applied such a conversion, verify the stored key before retrying
-the original submission. The journal cannot infer its previous spelling.
+change these values on disk. If an older writer applied such a conversion,
+verify the stored key before retrying the original submission. The journal
+cannot infer its previous spelling.
 Recovery rejects duplicate resource names in stored claims because choosing
 one of the conflicting quantities could undercount occupied capacity.
 

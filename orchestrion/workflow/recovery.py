@@ -35,8 +35,6 @@ def _restore_node(record: dict, node: dict) -> Optional[NodeResult]:
             raise JournalError("durable lease changed during recovery")
         if status not in (NodeStatus.RUNNING, NodeStatus.CANCELLING, NodeStatus.UNKNOWN):
             raise JournalError("durable lease has an inconsistent operation state")
-        if not isinstance(node["claims"], dict):
-            raise JournalError("durable lease has invalid resource claims")
         claims = tuple(
             ResourceClaim(name, units) for name, units in node["claims"].items()
         )

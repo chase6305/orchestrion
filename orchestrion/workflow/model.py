@@ -1,11 +1,26 @@
 """Transport-independent workflow definitions and execution snapshots."""
 
 import math
+import re
 from dataclasses import dataclass, field
 from enum import Enum
+from json import loads
 from json.encoder import encode_basestring_ascii
 from typing import Any, Dict, Mapping, Optional, Tuple, Union
 from urllib.parse import quote
+
+_SURROGATE_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
+
+
+def _json_key(value: str) -> str:
+    """Use the same field name for dictionary lookup and durable JSON."""
+    if type(value) is not str:
+        value = str.__str__(value)
+    # A literal pair of surrogate code points and the corresponding Unicode
+    # character have identical ASCII JSON encodings. Keep lone surrogates.
+    if not value.isascii() and _SURROGATE_PAIR.search(value):
+        return loads(encode_basestring_ascii(value))
+    return value
 
 
 def _name(value: str, label: str) -> str:
@@ -59,7 +74,8 @@ class Resource:
     capacity: int = 1
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "name", _name(self.name, "resource name"))
+        name = _name(self.name, "resource name")
+        object.__setattr__(self, "name", _json_key(name))
         _positive_int(self.capacity, "resource capacity")
         object.__setattr__(self, "capacity", int.__int__(self.capacity))
 
@@ -70,7 +86,8 @@ class ResourceClaim:
     units: int = 1
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "resource", _name(self.resource, "claimed resource"))
+        name = _name(self.resource, "claimed resource")
+        object.__setattr__(self, "resource", _json_key(name))
         _positive_int(self.units, "claim units")
         object.__setattr__(self, "units", int.__int__(self.units))
 
@@ -86,14 +103,20 @@ class OutputRef:
         object.__setattr__(self, "node_id", _name(self.node_id, "output node ID"))
         if isinstance(self.path, (str, bytes)):
             raise TypeError("output path must be a sequence of keys or indices")
-        object.__setattr__(self, "path", tuple(self.path))
+        path = []
         for part in self.path:
-            if isinstance(part, bool) or not isinstance(part, (str, int)):
+            if isinstance(part, str):
+                part = _json_key(part)
+            elif isinstance(part, int) and not isinstance(part, bool):
+                part = int.__int__(part)
+                if part < 0:
+                    raise ValueError("output indices must be nonnegative")
+            else:
                 raise TypeError(
                     "output path must contain string keys or integer indices"
                 )
-            if isinstance(part, int) and part < 0:
-                raise ValueError("output indices must be nonnegative")
+            path.append(part)
+        object.__setattr__(self, "path", tuple(path))
 
 
 def _snapshot(
@@ -171,6 +194,9 @@ def _snapshot(
                         if remaining is not None:
                             scalar(key)
                             charge(1)
+                        key = _json_key(key)
+                        if key in result:
+                            raise ValueError("duplicate JSON object key")
                         result[key] = visit(child)
                 else:
                     result = [visit(child) for child in item]

@@ -15,6 +15,7 @@ from orchestrion.workflow import (
     JournalError,
     Node,
     NodeStatus,
+    OutputRef,
     Resource,
     ResourceClaim,
     RunStatus,
@@ -27,6 +28,62 @@ from orchestrion.workflow import (
 
 async def echo(context, inputs):
     return inputs
+
+
+def test_json_aliases_cannot_overwrite_a_field_or_hide_a_claim():
+    pair, symbol = "\ud83d\udcf7", "\U0001f4f7"
+    assert ResourceClaim(pair).resource == Resource(symbol).name
+    assert OutputRef("read", (pair,)).path == (symbol,)
+    assert Node("read", "echo", {pair: 1}).inputs == {symbol: 1}
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        Node("read", "echo", {pair: 1, symbol: 2})
+    with pytest.raises(ValueError, match="duplicate resource"):
+        WorkflowEngine([], [Resource(pair), Resource(symbol)])
+
+
+def test_output_paths_and_fields_match_the_durable_submission(tmp_path):
+    class Field(str):
+        def __hash__(self):
+            return hash((type(self), str.__str__(self)))
+
+        def __eq__(self, other):
+            return type(self) is type(other) and str.__eq__(self, other)
+
+    class Index(int):
+        def __lt__(self, other):
+            return False
+
+    with pytest.raises(ValueError, match="nonnegative"):
+        OutputRef("read", (Index(-1),))
+    with pytest.raises(ValueError, match="duplicate JSON object key"):
+        Node("read", "echo", {"data": {Field("x"): 1, "x": 2}})
+
+    def graph(key, index):
+        return Workflow(
+            (
+                Node("read", "echo", {key: [42]}),
+                Node("use", "echo", {"value": OutputRef("read", ("x", index))}),
+                Node("again", "echo", {"value": OutputRef("read", (key, 0))}),
+            )
+        )
+
+    async def scenario():
+        path = tmp_path / "cell.db"
+        actions = [Action("echo", echo)]
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(actions, journal=journal) as engine:
+                run = engine.submit(graph(Field("x"), Index(0)), idempotency_key="once")
+                result = await run.wait(2)
+                assert result.status is RunStatus.SUCCEEDED
+                assert result.nodes["read"].output == {"x": [42]}
+                for name in ("use", "again"):
+                    assert result.nodes[name].output == {"value": 42}
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(actions, journal=journal) as engine:
+                replay = engine.submit(graph("x", 0), idempotency_key="once")
+                assert await replay.wait(2) == result
+
+    asyncio.run(scenario())
 
 
 def test_interrupted_queue_recovers_in_groups_without_losing_a_late_lease(tmp_path):

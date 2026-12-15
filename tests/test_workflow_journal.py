@@ -1384,7 +1384,11 @@ def test_fault_mid_graph_stop_rolls_back_entire_durable_transition(tmp_path, sto
         ("UPDATE nodes SET claims='[]'", "invalid resource claims"),
         (
             "UPDATE nodes SET claims='{\"arm\":2,\"\\u0061rm\":1}'",
-            "duplicate resource claim",
+            "duplicate JSON object key",
+        ),
+        (
+            "UPDATE nodes SET checkpoint='{\"data\":[{\"op\":1,\"op\":2}]}'",
+            "duplicate JSON object key",
         ),
         (
             "UPDATE nodes SET lease_active=0, reconciled_at='?', "

@@ -117,6 +117,17 @@ def _json(value: Any) -> str:
     return "null" if value is None else _ENCODER.encode(value)
 
 
+def _unique_fields(pairs) -> dict:
+    """Never let JSON silently discard a resource reservation or a ticket."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise JournalError("duplicate JSON object key in journal")
+    return fields
+
+
+_DECODER = json.JSONDecoder(object_pairs_hook=_unique_fields)
+
+
 def _read_json(value: Optional[str]) -> Any:
     # No output and empty claims are common for entire graphs. Each caller
     # still gets its own mutable containers.
@@ -124,24 +135,9 @@ def _read_json(value: Optional[str]) -> Any:
         return None
     if value == "{}":
         return {}
-    return json.loads(value)
-
-
-def _unique_claims(pairs) -> dict:
-    """Reject ambiguous legacy claims before JSON can discard a reservation."""
-    claims = dict(pairs)
-    if len(claims) != len(pairs):
-        raise JournalError("durable operation has a duplicate resource claim")
-    return claims
-
-
-_CLAIM_DECODER = json.JSONDecoder(object_pairs_hook=_unique_claims)
-
-
-def _read_claims(value: str) -> dict:
     if not isinstance(value, str):
-        raise JournalError("durable operation has invalid resource claims")
-    return {} if value == "{}" else _CLAIM_DECODER.decode(value)
+        raise JournalError("invalid JSON storage in journal")
+    return _DECODER.decode(value)
 
 
 def _pending_nodes(run_id: str, compiled) -> Iterator[tuple]:
@@ -594,7 +590,7 @@ class SQLiteJournal:
         # Repeated immutable capability names can outlive this read in many
         # retained handles. Keep the lookup table local to this batch.
         labels = {}
-        encoded_claims = decoded_claims = None
+        encoded_claims = object()
         for row in rows:
             node = dict(zip(columns, row))
             record = records.get(node["run_id"])
@@ -612,7 +608,9 @@ class SQLiteJournal:
             # always get independent dictionaries, including adjacent copies.
             if node_factory is None or node["claims"] != encoded_claims:
                 encoded_claims = node["claims"]
-                decoded_claims = _read_claims(encoded_claims)
+                decoded_claims = _read_json(encoded_claims)
+                if not isinstance(decoded_claims, dict):
+                    raise JournalError("durable operation has invalid resource claims")
             node["claims"] = decoded_claims
             node["checkpoint"] = _read_json(node["checkpoint"])
             if node["lease_active"] not in (0, 1):
