@@ -490,6 +490,7 @@ Start small on disk because the probe uses real synchronous commits.
 ```bash
 python -m examples.benchmark_workflow_journal --runs 16 --nodes 8 --keys 4 --events 1000 --repeats 5
 python -m examples.benchmark_workflow_journal --runs 7 --nodes 128 --result-batch-size 32
+python -m examples.benchmark_workflow_journal --runs 64 --nodes 1 --keys 64 --prune-batch-size 16
 ```
 
 The first `--keys` runs have distinct idempotency keys. The remaining runs leave
@@ -501,3 +502,9 @@ SQLite, temporary filesystem and journal mode for comparisons. A memory-backed
 temporary directory can isolate CPU costs but cannot measure durable storage
 latency. For a disk comparison, run the second command with both
 `--result-batch-size 1` and `--result-batch-size 32`.
+
+Use `--prune-batch-size` to time removal of settled keys after the restart
+measurements. The third example removes four groups of 16 keys. The report's
+`prune_batch_seconds` is the median per group, including the SQLite commit.
+The probe leaves any incomplete group in place and reopens the journal to
+check the retained count. Omit the option or set it to zero to skip pruning.

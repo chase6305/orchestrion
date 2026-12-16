@@ -1,4 +1,4 @@
-"""Measure durable no-op workflows and repeated restarts of the same journal.
+"""Measure durable no-op workflows, repeated restarts and optional key pruning.
 
 Run: python -m examples.benchmark_workflow_journal --runs 16 --nodes 8 --keys 4
 Each run writes real SQLite transactions to a temporary directory.
@@ -70,6 +70,27 @@ async def _restart(path, keys, events, mode):
             return elapsed
 
 
+async def _prune(path, keys, events, mode, batch_size):
+    """Time only complete batches and check retained keys after a fresh open."""
+    gc.collect()
+    samples = []
+    with SQLiteJournal(path, max_events_per_run=events, journal_mode=mode) as journal:
+        async with WorkflowEngine(
+            [], journal=journal, max_idempotency_keys=keys
+        ) as engine:
+            for keep in range(keys - batch_size, -1, -batch_size):
+                start = time.perf_counter()
+                removed = engine.prune_idempotency_keys(keep)
+                samples.append(time.perf_counter() - start)
+                assert removed == batch_size
+    await _restart(path, keys % batch_size, events, mode)
+    return {
+        "prune_batch_size": batch_size,
+        "prune_batches": len(samples),
+        "prune_batch_seconds": statistics.median(samples),
+    }
+
+
 async def benchmark(
     runs: int,
     nodes: int,
@@ -78,8 +99,11 @@ async def benchmark(
     repeats: int,
     mode: str = "auto",
     result_batch_size: int = 1,
+    prune_batch_size: int = 0,
 ) -> dict:
-    """Measure submit through completion, then journal open through engine entry."""
+    """Measure submission, restart and optionally removal of settled keys."""
+    if not 0 <= prune_batch_size <= keys:
+        raise ValueError("prune batch size must be between zero and keys")
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "history.db"
         selected, create_seconds, write_seconds = await _write(
@@ -95,7 +119,7 @@ async def benchmark(
                 peak = tracemalloc.get_traced_memory()[1]
             finally:
                 tracemalloc.stop()
-        return {
+        report = {
             "python": platform.python_version(),
             "sqlite": sqlite3.sqlite_version,
             "journal_mode": selected,
@@ -110,6 +134,9 @@ async def benchmark(
             "restart_seconds": statistics.median(restarts),
             "restart_peak_python_bytes": peak,
         }
+        if prune_batch_size:
+            report.update(await _prune(path, keys, events, mode, prune_batch_size))
+        return report
 
 
 def main() -> None:
@@ -121,6 +148,12 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--mode", choices=("auto", "delete", "wal"), default="auto")
     parser.add_argument("--result-batch-size", type=int, default=1)
+    parser.add_argument(
+        "--prune-batch-size",
+        type=int,
+        default=0,
+        help="time removal of this many completed keys per batch (0 disables)",
+    )
     args = parser.parse_args()
     if min(args.runs, args.nodes, args.events, args.repeats) < 1:
         parser.error("runs, nodes, events and repeats must be positive")
@@ -128,6 +161,8 @@ def main() -> None:
         parser.error("keys must be between zero and runs")
     if args.result_batch_size < 1:
         parser.error("result batch size must be positive")
+    if not 0 <= args.prune_batch_size <= args.keys:
+        parser.error("prune batch size must be between zero and keys")
     print(json.dumps(asyncio.run(benchmark(**vars(args))), indent=2))
 
 
