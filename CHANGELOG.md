@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- Commit the final SQLite results and run outcome together. Keep confirmed
+  results when only the run update fails. Stop dispatch after a lost intent
+  or a failed write, including peers waiting on the same transaction.
+- Add `SQLiteJournal(path, result_batch_size=...)` to group successes per run.
+  The default stays at one. A crash before commit can leave more operations
+  `UNKNOWN` and holding resources when larger batches are enabled.
+- Add two partial indexes to v1 journals and restore retained runs in at most
+  two queries. Rebuild earlier run-ID recovery indexes once with compact
+  integer keys. Validate selected records and all claims before updating
+  interrupted work. Group updates by run and prior state, with one completion
+  timestamp per group. Construct recovered events on demand.
+- Release unkeyed results after a successful commit when callers drop their
+  handles. Keep outstanding leases until confirmation. Read results and
+  checkpoints through `journal.get_run(run_id)`.
+- Trim audit events without recounting the retained history on every append.
+  Prune submission keys in one transaction in both journal modes.
+  Preserve unresolved operations. Restore confirmed keys in submission
+  order without rescanning protected keys. Detach all removed keys before
+  releasing their handles.
+- Reject reentrant SQLite writes and block submission until recovery finishes.
+  Defer cancellation records until the current commit. Preserve keys claimed
+  by callbacks during admission and count each completed key once. Settle
+  accepted follow-up runs if their scheduler cannot start.
+- Preserve SDK identifiers, resource claims, outcomes and ticket text across
+  replay. Reject invalid UTF-8 identifiers, ambiguous JSON fields, nonfinite
+  numbers and inconsistent durable identities. Escape undecodable diagnostics.
+- Capture action bindings at registration and use the same checked workflow
+  for fingerprinting and dispatch. Compile fixed `workflow_action()` plans
+  once at construction. Rebuild the action to refresh custom template hooks.
+- Bind references while copying inputs, stop at the byte limit and isolate
+  schema edits. Encode wide inputs in smaller groups while preserving v1
+  fingerprints. Keep deep replayed results readable across Python versions.
 - Store workflow dependency counts and successor lists only where edges exist.
   Skip graph traversal allocation when leaf nodes complete.
 - Remove cancelled workflow nodes directly from dispatch and resource queues.

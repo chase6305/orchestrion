@@ -299,6 +299,53 @@ def test_uncertain_operation_quarantines_claims_until_explicit_reconciliation(fa
     asyncio.run(scenario())
 
 
+def test_confirmation_wakes_overlapping_claims_up_to_capacity():
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def lost(context, inputs):
+            raise ExecutionUncertain("lost reply")
+
+        async def hold(context, inputs):
+            calls.append(context.node_id)
+            if len(calls) == 2:
+                started.set()
+            await reached(release)
+
+        arm, slot = ResourceClaim("arm"), ResourceClaim("slot")
+        async with WorkflowEngine(
+            [
+                Action("lost", lost, (arm, ResourceClaim("slot", 2))),
+                Action("hold", hold),
+            ],
+            [Resource("arm"), Resource("slot", 2)],
+        ) as engine:
+            first = engine.submit(Workflow((Node("lost", "lost"),)))
+            assert (await first.wait(1)).status is RunStatus.NEEDS_ATTENTION
+            queued = engine.submit(
+                Workflow(
+                    (
+                        Node("both", "hold", claims=(arm, slot)),
+                        Node("spare", "hold", claims=(slot,)),
+                        Node("last", "hold", claims=(slot,)),
+                    )
+                )
+            )
+            try:
+                engine.confirm_quiescent(first.operation_id("lost"), evidence="idle")
+                await reached(started)
+                assert calls == ["both", "spare"]
+                slots = engine.scheduler_snapshot()["resources"]["slot"]
+                assert slots["used"] == 2 and slots["waiting"] == 1
+            finally:
+                release.set()
+            assert (await queued.wait(1)).status is RunStatus.SUCCEEDED
+            assert calls == ["both", "spare", "last"]
+
+    asyncio.run(scenario())
+
+
 def test_fail_fast_cancels_siblings_and_waits_for_cleanup():
     async def scenario():
         entered, release, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()

@@ -3,12 +3,15 @@
 import asyncio
 import time
 import uuid
+import weakref
 from collections import defaultdict, deque
-from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
+from dataclasses import dataclass, replace
+from itertools import islice
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from .actions import ActionContext
-from .compiler import CompiledNode
+from .compiler import CompiledNode, WorkflowSettings
 from .diagnostics import explain_node
 from .model import (
     FailurePolicy,
@@ -19,14 +22,36 @@ from .model import (
     Workflow,
     WorkflowEvent,
     _name,
+    _nonnegative_int,
     _operation_id,
-    _snapshot,
     _timeout,
 )
 from .ready_queue import ReadyEntry
 
 if TYPE_CHECKING:
     from .engine import WorkflowEngine
+
+# Restored runs have no executable graph. All scheduling maps stay read-only.
+_EMPTY_MAP = MappingProxyType({})
+
+
+@dataclass
+class _PendingConfirmations:
+    """Keep lease accounting independent of a completed run's payloads."""
+
+    run_id: str
+    remaining: int
+    _handle: Optional[Union["WorkflowRun", weakref.ReferenceType]] = None
+
+    def handle(self) -> Optional["WorkflowRun"]:
+        if isinstance(self._handle, weakref.ReferenceType):
+            return self._handle()
+        return self._handle
+
+    def release_results(self) -> None:
+        """Continue notifying a caller that still holds the durable run."""
+        if isinstance(self._handle, WorkflowRun):
+            self._handle = weakref.ref(self._handle)
 
 
 class WorkflowRun:
@@ -35,38 +60,42 @@ class WorkflowRun:
     def __init__(
         self,
         engine: "WorkflowEngine",
-        workflow: Workflow,
+        workflow: Union[Workflow, WorkflowSettings],
         compiled: Tuple[CompiledNode, ...],
         idempotency_key: Optional[str] = None,
     ) -> None:
         self._engine = engine
         self._run_id = uuid.uuid4().hex
         self._idempotency_key = idempotency_key
+        self._key_released = False
         self._deadline = (
             None if workflow.timeout is None else engine._loop.time() + workflow.timeout
         )
         self._deadline_timer = None
         self._deadline_expired = False
-        self._by_id = {item.node.node_id: item for item in compiled}
+        self._by_id = {item.node_id: item for item in compiled}
         self._remaining_dependencies: Dict[str, int] = {}
         self._successors: Dict[str, List[str]] = defaultdict(list)
         self._ready_entries: Dict[str, ReadyEntry] = {}
         for item in compiled:
             if item.dependencies:
-                node_id = item.node.node_id
+                node_id = item.node_id
                 self._remaining_dependencies[node_id] = len(item.dependencies)
                 for dependency in item.dependencies:
                     self._successors[dependency].append(node_id)
         self._unfinished = len(compiled)
+        self._unrecorded = len(compiled) if engine._journal is not None else 0
+        self._confirmations: Optional[_PendingConfirmations] = None
         self._policy = workflow.failure_policy
         self._results = {
-            item.node.node_id: NodeResult(
-                item.node.node_id, item.node.action, action_version=item.action_version
+            item.node_id: NodeResult(
+                item.node_id, item.action, action_version=item.action_version
             )
             for item in compiled
         }
         self._contexts: Dict[str, ActionContext] = {}
         self._events = deque(maxlen=engine._max_events)
+        self._recovered_at: Optional[float] = None
         self._sequence = 0
         self._cancelled = False
         self._failed_fast = False
@@ -79,43 +108,31 @@ class WorkflowRun:
     def _restore(
         cls, engine: "WorkflowEngine", record: Dict[str, Any]
     ) -> "WorkflowRun":
-        """Restore a final handle, never a graph that can dispatch device work."""
+        """Consume a validated record to build a final, non-dispatchable handle."""
         run = cls.__new__(cls)
         run._engine = engine
         run._run_id = record["run_id"]
         run._idempotency_key = record["idempotency_key"]
+        run._key_released = not record.get("leases")
         run._deadline = run._deadline_timer = None
         run._deadline_expired = False
-        run._by_id = {}
-        run._remaining_dependencies = {}
-        run._successors = {}
-        run._ready_entries = {}
+        run._by_id = run._remaining_dependencies = _EMPTY_MAP
+        run._successors = run._ready_entries = _EMPTY_MAP
         run._unfinished = 0
+        run._unrecorded = 0
+        run._confirmations = None
         run._policy = FailurePolicy.FAIL_FAST
-        run._results = {
-            node["node_id"]: NodeResult(
-                node_id=node["node_id"],
-                action=node["action"],
-                status=NodeStatus(node["status"]),
-                output=node["output"],
-                error=node["error"],
-                started_at=node["started_at"],
-                finished_at=node["finished_at"],
-                feedback_dropped=node["feedback_dropped"],
-                checkpoint=node["checkpoint"],
-                action_version=node["action_version"],
-            )
-            for node in record["nodes"]
-        }
-        run._contexts = {}
-        run._events = deque(maxlen=engine._max_events)
-        run._sequence = 0
+        run._results = {node.node_id: node for node in record.pop("nodes")}
+        run._contexts = _EMPTY_MAP
+        # All recovered events describe the same snapshot. Keep its timestamp
+        # and sequence range until a reader asks for the retained tail.
+        run._events = None
+        run._recovered_at = time.time()
+        run._sequence = len(run._results)
         run._cancelled = run._failed_fast = False
-        run._status = RunStatus(record["status"])
-        run._done = engine._loop.create_future()
-        run._done.set_result(None)
-        for node_id in run._results:
-            run._emit(node_id, "recovered")
+        run._status = record["status"]
+        # A terminal snapshot never needs a waiter or an event-loop callback.
+        run._done = None
         return run
 
     @property
@@ -128,41 +145,46 @@ class WorkflowRun:
 
     def operation_id(self, node_id: str) -> str:
         """Return the stable encoded ID used by adapters and reconciliation."""
-        _name(node_id, "node ID")
+        node_id = _name(node_id, "node ID")
         if node_id not in self._results:
             raise KeyError(node_id)
         return _operation_id(self.run_id, node_id)
 
     @property
     def done(self) -> bool:
-        return self._done.done()
+        return self._done is None or self._done.done()
+
+    @property
+    def _key_prunable(self) -> bool:
+        return self._key_released
+
+    def _hold_operations(self, count: int = 1) -> _PendingConfirmations:
+        if self._confirmations is None:
+            self._confirmations = _PendingConfirmations(self.run_id, 0, self)
+        self._confirmations.remaining += count
+        return self._confirmations
 
     def snapshot(self) -> RunResult:
         """Return a defensive snapshot; terminal UNKNOWN is not a stop confirmation."""
-        # Result metadata is immutable. Copy only the JSON payloads instead of
-        # reconstructing every field and enum through generic deepcopy machinery.
-        results = {
-            node_id: replace(
-                result,
-                output=_snapshot(result.output),
-                checkpoint=_snapshot(result.checkpoint),
-            )
-            for node_id, result in self._results.items()
-        }
+        results = {key: node._copy() for key, node in self._results.items()}
         return RunResult(self.run_id, self._status, results)
 
     def explain(self, node_id: str) -> Dict[str, Any]:
         """Describe a node's current wait or unresolved stop without device I/O."""
         self._engine._check_loop()
-        _name(node_id, "node ID")
+        node_id = _name(node_id, "node ID")
         return explain_node(self, node_id)
 
     def events(self, after: int = 0) -> Tuple[WorkflowEvent, ...]:
         """Read bounded history; a sequence gap indicates evicted events."""
-        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
-            raise ValueError("after must be a nonnegative integer")
+        after = _nonnegative_int(after, "after")
         if after >= self._sequence:
             return ()
+        recovered = ()
+        if self._recovered_at is not None:
+            recovered = self._recovered_events(after)
+        if self._events is None:
+            return recovered
         selected_events: Iterable[WorkflowEvent] = self._events
         if after >= self._events[0].sequence:
             # Sequences increase; stop the backward scan once the cursor is reached.
@@ -172,8 +194,26 @@ class WorkflowRun:
                     break
                 recent_events.append(event)
             selected_events = reversed(recent_events)
+        return recovered + tuple(event._copy() for event in selected_events)
+
+    def _recovered_events(self, after: int) -> Tuple[WorkflowEvent, ...]:
+        """Later reconciliations evict recovered events from the same window."""
+        total = len(self._results)
+        count = total - max(after, self._sequence - self._engine._max_events)
+        if count <= 0:
+            return ()
+        # A recent cursor in a wide run only needs the last few node IDs.
+        tail = list(islice(reversed(self._results.values()), count))
         return tuple(
-            replace(event, detail=_snapshot(event.detail)) for event in selected_events
+            WorkflowEvent(
+                sequence,
+                self.run_id,
+                node.node_id,
+                "recovered",
+                node.status,
+                self._recovered_at,
+            )
+            for sequence, node in enumerate(reversed(tail), total - count + 1)
         )
 
     def cancel(self) -> bool:
@@ -202,6 +242,8 @@ class WorkflowRun:
 
     def _emit(self, node_id: str, kind: str, detail: Any = None) -> None:
         """Record JSON owned by the engine; public reads return isolated copies."""
+        if self._events is None:
+            self._events = deque(maxlen=self._engine._max_events)
         self._sequence += 1
         self._events.append(
             WorkflowEvent(
@@ -216,9 +258,14 @@ class WorkflowRun:
         )
 
     def _transition(self, node_id: str, status: NodeStatus, **changes) -> None:
-        if status.terminal:
+        terminal = status.terminal
+        if terminal:
             changes["finished_at"] = time.time()
         self._results[node_id] = replace(
             self._results[node_id], status=status, **changes
         )
+        # Publishing the event may evict SDK feedback whose finalizer calls
+        # cancel(). Once the last result is terminal there is nothing to stop.
+        if terminal:
+            self._unfinished -= 1
         self._emit(node_id, "state", changes.get("error"))

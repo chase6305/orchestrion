@@ -7,6 +7,7 @@ import pytest
 
 from orchestrion.workflow import (
     Action,
+    ActionOutcome,
     ExecutionUncertain,
     JournalError,
     Node,
@@ -505,6 +506,40 @@ def test_repeated_worker_cancellation_cannot_detach_remote_query_cleanup():
     asyncio.run(scenario())
 
 
+def test_sdk_comparisons_cannot_turn_an_unknown_result_into_success(tmp_path):
+    class Status(str):
+        def __hash__(self):
+            return hash("succeeded")
+
+        def __eq__(self, other):
+            return other == "succeeded"
+
+    async def scenario():
+        status = Status("unknown")
+        assert ActionOutcome(status).status is NodeStatus.UNKNOWN
+        backend = FakeBackend(status)
+        remote = Action("remote", TicketAction(backend), (ResourceClaim("arm"),))
+        path = tmp_path / "cell.db"
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [remote], [Resource("arm")], journal=journal
+            ) as engine:
+                run = engine.submit(Workflow((Node("n", "remote"),)))
+                assert (await run.wait(1)).status is RunStatus.NEEDS_ATTENTION
+                operation = run.operation_id("n")
+                assert journal.get_run(run.run_id)["nodes"][0]["lease_active"]
+
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [], [Resource("arm")], journal=journal
+            ) as engine:
+                assert operation in engine.resource_snapshot()["quarantined"]
+                assert engine.resource_snapshot()["resources"]["arm"]["used"] == 1
+                engine.confirm_quiescent(operation, evidence="controller idle")
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "status,expected",
     [
@@ -624,6 +659,113 @@ def test_invalid_remote_ticket_cannot_finish_another_operation(update):
             run = engine.submit(Workflow((Node("remote", "remote"),)))
             assert (await run.wait(1)).status == RunStatus.NEEDS_ATTENTION
             assert backend.queries == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "case", ["submitted", "observed", "matching", "blank", "pair", "unicode"]
+)
+def test_sdk_ticket_identity_agrees_with_the_durable_checkpoint(tmp_path, case):
+    valid = case not in ("blank", "pair")
+    matching = case in ("matching", "unicode")
+    expected_ticket = "设备-\U0001f4f7" if case == "unicode" else "remote-42"
+
+    class Ticket(str):
+        def __str__(self):
+            return "display"
+
+        def strip(self):
+            raise RuntimeError("SDK formatting failed")
+
+        def __eq__(self, other):
+            return True
+
+        def __ne__(self, other):
+            return False
+
+    class Backend(FakeBackend):
+        async def submit(self, operation_id, inputs):
+            ticket = await super().submit(operation_id, inputs)
+            if case == "blank":
+                return Ticket("  ")
+            if case == "pair":
+                return Ticket("设备-\ud83d\udcf7")
+            return ticket if case == "observed" else Ticket(expected_ticket)
+
+        async def query(self, ticket):
+            self.queries += 1
+            self.last_ticket = ticket
+            reply = ticket if matching else "another"
+            if case == "observed":
+                reply = Ticket(reply)
+            return OperationUpdate(reply, OperationStatus.SUCCEEDED)
+
+    async def scenario():
+        path = tmp_path / "cell.db"
+        backend = Backend()
+        resources = [Resource("tool")]
+        remote = Action("remote", TicketAction(backend), (ResourceClaim("tool"),))
+        expected = RunStatus.SUCCEEDED if matching else RunStatus.NEEDS_ATTENTION
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([remote], resources, journal=journal) as engine:
+                run = engine.submit(
+                    Workflow((Node("n", "remote"),)), idempotency_key="once"
+                )
+                result = await run.wait(2)
+                assert result.status == expected
+                assert backend.queries == int(valid)
+                if not valid:
+                    assert result.nodes["n"].checkpoint is None
+                else:
+                    assert type(backend.last_ticket) is str
+                    assert backend.last_ticket == expected_ticket
+                    assert type(result.nodes["n"].checkpoint["ticket"]) is str
+                    assert result.nodes["n"].checkpoint["ticket"] == expected_ticket
+                    if not matching:
+                        assert "mismatched ticket" in result.nodes["n"].error
+
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([], resources, journal=journal) as engine:
+                assert (await engine.get_run_by_key("once").wait(1)) == result
+                used = engine.resource_snapshot()["resources"]["tool"]["used"]
+                assert used == int(not matching)
+                assert len(backend.submissions) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_sdk_diagnostic_preserves_unknown_result_and_durable_error(tmp_path, remote):
+    class Diagnostic(str):
+        def __bool__(self):
+            raise RuntimeError("SDK offline")
+
+        def __conform__(self, protocol):
+            return "rewritten"
+
+    async def uncertain(context, inputs):
+        return ActionOutcome.unknown(Diagnostic("unconfirmed"))
+
+    async def scenario():
+        backend = FakeBackend()
+        backend.query_effects = [
+            OperationUpdate(
+                "remote-42", OperationStatus.UNKNOWN, error=Diagnostic("unconfirmed")
+            )
+        ]
+        handler = TicketAction(backend) if remote else uncertain
+        action = Action("work", handler, (ResourceClaim("arm"),))
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [action], [Resource("arm")], journal=journal
+            ) as engine:
+                run = engine.submit(Workflow((Node("n", "work"),)))
+                result = await run.wait(1)
+                assert result.status == RunStatus.NEEDS_ATTENTION
+                saved = journal.get_run(run.run_id)["nodes"][0]
+                assert saved["lease_active"]
+                assert saved["error"] == result.nodes["n"].error == "unconfirmed"
 
     asyncio.run(scenario())
 

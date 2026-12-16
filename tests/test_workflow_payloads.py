@@ -22,6 +22,7 @@ from orchestrion.workflow import (
     Workflow,
     WorkflowEngine,
 )
+from orchestrion.workflow.compiler import resolve_inputs
 from orchestrion.workflow.model import _snapshot
 
 
@@ -33,6 +34,9 @@ from orchestrion.workflow.model import _snapshot
         False,
         0,
         -1,
+        2**64 - 1,
+        -(2**64),
+        2**64 + 1,
         10**100,
         -(10**100),
         1.25,
@@ -103,6 +107,11 @@ def test_string_subclass_hooks_do_not_affect_json_budget(text):
 
         def __str__(self):
             raise AssertionError("custom string conversion must not be used")
+
+        def isascii(self):
+            raise AssertionError("custom character classification must not be used")
+
+        isprintable = isascii
 
     payload = {Text("key"): Text(text)}
     size = len(json.dumps({"key": text}, ensure_ascii=True, separators=(",", ":")))
@@ -175,8 +184,11 @@ def test_oversized_iterated_container_stops_before_consuming_all_items():
     assert 0 < len(visited) < 20
 
 
-def test_output_reference_budget_matches_its_json_preview():
-    reference = OutputRef('vision/中"', ("poses", 0, "x"))
+@pytest.mark.parametrize(
+    "path", [(), ("",), (0,), ("poses", 0, "x"), ('中"\n', 2**64, "😀")]
+)
+def test_output_reference_budget_matches_its_json_preview(path):
+    reference = OutputRef('vision/中"', path)
     preview = {
         "target": {
             "$output": {"node_id": reference.node_id, "path": list(reference.path)}
@@ -187,6 +199,158 @@ def test_output_reference_budget_matches_its_json_preview():
     assert snapshot["target"] is reference
     with pytest.raises(PayloadLimitError):
         _snapshot({"target": reference}, references=True, max_bytes=size - 1)
+
+
+def test_binding_stops_copying_repeated_outputs_at_the_input_limit():
+    visited = []
+
+    class Source(list):
+        def __iter__(self):
+            for value in range(1000):
+                visited.append(value)
+                yield "x" * 16
+
+    inputs = {"samples": [OutputRef("source")] * 2}
+    with pytest.raises(PayloadLimitError):
+        resolve_inputs(inputs, {"source": Source()}, max_bytes=128)
+    assert 0 < len(visited) < 10
+
+
+def test_oversized_binding_stops_before_looking_up_later_references():
+    inputs = {"samples": [OutputRef("large"), OutputRef("later", ("missing",))]}
+    with pytest.raises(PayloadLimitError):
+        resolve_inputs(inputs, {"large": "x" * 512, "later": {}}, max_bytes=128)
+
+
+@pytest.mark.parametrize("limit", [None, 128])
+def test_bound_output_cannot_introduce_new_references(limit):
+    outputs = {"source": [{"nested": OutputRef("other")}], "other": "unrelated"}
+    with pytest.raises(TypeError, match="finite JSON"):
+        resolve_inputs({"value": OutputRef("source")}, outputs, max_bytes=limit)
+
+
+def test_repeated_bindings_have_independent_copies_and_a_shared_byte_limit():
+    source = {"values": [{"sample": "x" * 80}]}
+    inputs = {"samples": [OutputRef("source", ("values", 0))] * 2}
+    expected = {"samples": source["values"] * 2}
+    size = len(json.dumps(expected, separators=(",", ":")))
+    with pytest.raises(PayloadLimitError):
+        resolve_inputs(inputs, {"source": source}, max_bytes=size - 1)
+    for limit in (size, None):
+        bound = resolve_inputs(inputs, {"source": source}, max_bytes=limit)
+        assert bound == expected
+        bound["samples"][0].clear()
+        assert bound["samples"][1] == source["values"][0] == {"sample": "x" * 80}
+
+
+@pytest.mark.parametrize("with_reference", [False, True])
+@pytest.mark.parametrize("limit", [None, 256])
+def test_schema_cannot_change_an_admitted_command_or_its_replay(
+    tmp_path, with_reference, limit
+):
+    retained, calls = [], []
+
+    class InspectingSchema(RequestSchema):
+        def validate_template(self, values, *, is_deferred):
+            retained.append(values)
+
+        def validate(self, values):
+            retained.append(values)
+            return super().validate(values)
+
+    async def record(context, inputs):
+        calls.append(context.node_id)
+        return inputs
+
+    async def scenario():
+        inputs = {"config": {"gain": 1}}
+        expected = {"config": {"gain": 1}}
+        if with_reference:
+            inputs["sample"] = OutputRef("read", ("x",))
+            expected["sample"] = 42
+        actions = [
+            Action("read", record),
+            Action("use", record, input_schema=InspectingSchema({}, allow_extra=True)),
+        ]
+        workflow = Workflow(
+            (
+                Node("read", "read", {"x": 42, "y": 127}),
+                Node("use", "use", inputs, after=("read",)),
+            )
+        )
+        for attempt in range(2):
+            with SQLiteJournal(tmp_path / "cell.db") as journal:
+                async with WorkflowEngine(
+                    actions, journal=journal, max_input_bytes_per_node=limit
+                ) as engine:
+                    run = engine.submit(workflow, idempotency_key="stable")
+                    if not attempt:
+                        retained[0]["config"]["gain"] = 999
+                        if with_reference:
+                            retained[0]["sample"] = OutputRef("read", ("y",))
+                    result = await run.wait(1)
+                    assert result.nodes["use"].output == expected
+                    assert calls == ["read", "use"]
+
+    asyncio.run(scenario())
+
+
+def test_input_budget_covers_defaults_added_by_a_node_subclass():
+    class ConfiguredNode(Node):
+        def __post_init__(self):
+            super().__post_init__()
+            if self.inputs.get("load_defaults"):
+                self.inputs["extra"] = "x" * 128
+
+    async def record(context, inputs):
+        return inputs
+
+    engine = WorkflowEngine([Action("record", record)], max_input_bytes_per_node=64)
+    node = ConfiguredNode("n", "record")
+    node.inputs["load_defaults"] = True
+    with pytest.raises(PayloadLimitError):
+        engine.validate(Workflow((node,)))
+    assert node.inputs == {"load_defaults": True}
+
+
+def test_schema_expansion_is_rejected_before_admission(tmp_path):
+    class ExpandingSchema(RequestSchema):
+        def validate_template(self, values, *, is_deferred):
+            values["extra"] = "x" * 500
+
+    async def scenario():
+        calls = []
+
+        async def record(context, inputs):
+            calls.append(context.node_id)
+
+        action = Action("record", record, input_schema=ExpandingSchema({}))
+        workflow = Workflow(
+            (Node("a", "record"), Node("b", "record", {"ref": OutputRef("a")}))
+        )
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [action], journal=journal, max_input_bytes_per_node=100
+            ) as engine:
+                with pytest.raises(PayloadLimitError):
+                    engine.submit(workflow, idempotency_key="key")
+                assert engine.get_run_by_key("key") is None
+                assert journal._load() == []
+                assert calls == []
+
+    asyncio.run(scenario())
+
+
+def test_empty_input_mapping_still_requires_two_bytes():
+    async def noop(context, inputs):
+        return None
+
+    graph = Workflow((Node("n", "noop"),))
+    action = Action("noop", noop)
+    with pytest.raises(PayloadLimitError):
+        WorkflowEngine([action], max_input_bytes_per_node=1).validate(graph)
+    preview = WorkflowEngine([action], max_input_bytes_per_node=2).validate(graph)
+    assert preview["nodes"][0]["inputs"] == {}
 
 
 def test_large_literal_is_rejected_before_io_and_does_not_reserve_key(tmp_path):

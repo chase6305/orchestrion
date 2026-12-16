@@ -68,6 +68,58 @@ def test_concurrent_intents_are_committed_atomically_before_any_adapter_entry(tm
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("failed_event", ["checkpoint", "settled", "finished"])
+def test_journal_failure_blocks_peers_after_shared_dispatch_commit(
+    tmp_path, failed_event
+):
+    """All intents committed, but only the first adapter entered before the fault."""
+    path = tmp_path / "cell.db"
+    calls = []
+
+    async def scenario():
+        async def record(context, inputs):
+            calls.append(context.node_id)
+            if failed_event == "checkpoint":
+                context.checkpoint("ticket")
+
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [Action("record", record, (ResourceClaim("arm"),))],
+                [Resource("arm", capacity=2)],
+                journal=journal,
+            ) as engine:
+                journal._db.execute(
+                    "CREATE TEMP TRIGGER block_event BEFORE INSERT ON events "
+                    f"WHEN NEW.kind='{failed_event}' BEGIN "
+                    "SELECT RAISE(ABORT, 'journal fault'); END"
+                )
+                first, second = (
+                    engine.submit(
+                        Workflow((Node(name, "record"),)), idempotency_key=name
+                    )
+                    for name in ("first", "second")
+                )
+                _, blocked = await asyncio.gather(first.wait(2), second.wait(2))
+                assert calls == ["first"]
+                assert "journal fault" in engine.scheduler_snapshot()["journal_error"]
+                assert blocked.nodes["second"].status == NodeStatus.FAILED
+                assert "journal fault" in blocked.nodes["second"].error
+                # This intent reached disk before the fault. The failure
+                # prevents writing the later decision to skip adapter entry.
+                assert journal.events(second.run_id)[-1]["kind"] == "dispatch_intent"
+
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [], [Resource("arm", capacity=2)], journal=journal
+            ) as engine:
+                run = engine.get_run_by_key("second")
+                assert run.snapshot().nodes["second"].status == NodeStatus.UNKNOWN
+                quarantined = engine.resource_snapshot()["quarantined"]
+                assert run.operation_id("second") in quarantined
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("history_limit", [1, 2, 3])
 def test_interleaved_dispatch_batches_keep_each_runs_event_limit(tmp_path, history_limit):
     async def scenario():
@@ -112,6 +164,10 @@ def test_interleaved_dispatch_batches_keep_each_runs_event_limit(tmp_path, histo
                     assert all(
                         event["kind"] in {"settled", "finished"} for event in events
                     )
+                    if history_limit > 1:
+                        cursor = events[-2]["sequence"]
+                        assert events[-1]["sequence"] == cursor + 1
+                        assert journal.events(run.run_id, after=cursor) == events[-1:]
                     assert journal.events(run.run_id, after=events[-1]["sequence"]) == []
 
     asyncio.run(scenario())

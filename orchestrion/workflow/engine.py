@@ -2,14 +2,17 @@
 
 import asyncio
 import copy
+import heapq
 import inspect
+import sys
 import time
 import weakref
 from collections import OrderedDict, deque
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import partial
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from itertools import islice
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from orchestrion.schema import CommandValidationError
 from orchestrion.utils.errors import exception_description as _error_text
@@ -20,6 +23,7 @@ from .actions import Action, ActionContext
 from .async_tools import find_task_owner
 from .compiler import (
     CompiledNode,
+    WorkflowSettings,
     check_claims,
     compile_workflow,
     describe_inputs,
@@ -29,25 +33,35 @@ from .compiler import (
 )
 from .diagnostics import scheduler_snapshot
 from .dispatch import DispatchBarrier
-from .journal import JournalError, SQLiteJournal
+from .journal import (
+    JournalError,
+    JournalInUse,
+    SQLiteJournal,
+    _check_journal_text,
+    _journal_diagnostic,
+)
 from .model import (
     ActionCancelled,
     ActionOutcome,
     ExecutionUncertain,
     FailurePolicy,
+    NodeResult,
     NodeStatus,
     Resource,
     ResourceClaim,
     RunStatus,
     Workflow,
+    _copy_payload,
     _name,
+    _nonnegative_int,
     _positive_int,
+    _run_status,
     _snapshot,
     _timeout,
 )
 from .ready_queue import ReadyEntry, ReadyNode, ReadyQueue
 from .recovery import restore_journal
-from .run import WorkflowRun
+from .run import WorkflowRun, _PendingConfirmations
 
 # Limit one synchronous scheduling turn even when eager adapters finish inline.
 _DISPATCH_BATCH_SIZE = 128
@@ -121,6 +135,8 @@ class WorkflowEngine:
         for resource in resources:
             if not isinstance(resource, Resource):
                 raise TypeError("resources must contain Resource objects")
+            if type(resource) is not Resource:
+                resource = Resource(resource.name, resource.capacity)
             if resource.name in self._resources:
                 raise ValueError("duplicate resource: " + resource.name)
             self._resources[resource.name] = resource
@@ -128,12 +144,17 @@ class WorkflowEngine:
         for action in actions:
             if not isinstance(action, Action):
                 raise TypeError("actions must contain Action objects")
-            if action.name in self._actions:
-                raise ValueError("duplicate action: " + action.name)
+            name = _name(action.name, "action name")
+            if name in self._actions:
+                raise ValueError("duplicate action: " + name)
             claims = merge_claims(action.claims)
             check_claims(claims, self._resources)
-            self._actions[action.name] = replace(
-                action,
+            # Keep the handler paired with its version and checked claims even
+            # if a subclass reads these fields from live SDK configuration.
+            self._actions[name] = Action(
+                name,
+                action.handler,
+                version=action.version,
                 claims=claims,
                 input_schema=copy.deepcopy(action.input_schema),
                 output_schema=copy.deepcopy(action.output_schema),
@@ -141,15 +162,22 @@ class WorkflowEngine:
         self._max_concurrency = int.__int__(max_concurrency)
         self._max_active_runs = int.__int__(max_active_runs)
         self._max_nodes = int.__int__(max_nodes_per_run)
-        self._max_events = int.__int__(max_events_per_run)
+        # deque(maxlen=...) accepts only platform-sized sequence lengths.
+        self._max_events = min(int.__int__(max_events_per_run), sys.maxsize)
         self._max_idempotency_keys = int.__int__(max_idempotency_keys)
         self._max_pending_feedback = int.__int__(max_pending_feedback_per_action)
         self._submissions: Dict[str, Tuple[str, WorkflowRun]] = {}
+        # Count each keyed run once until both completion and final confirmation.
+        self._protected_key_count = 0
+        self._prune_queue = deque()
+        self._skipped_keys: Dict[str, int] = {}
+        self._skip_sequence = 0
+        self._released_keys: List[Tuple[int, str]] = []
         self._used = dict.fromkeys(self._resources, 0)
         self._leases: Dict[str, Tuple[ResourceClaim, ...]] = {}
-        self._quarantined: Dict[str, Tuple[WorkflowRun, str]] = {}
+        self._quarantined: Dict[str, Tuple[_PendingConfirmations, str]] = {}
         self._runs: Dict[str, WorkflowRun] = {}
-        self._finished_runs: OrderedDict[str, WorkflowRun] = OrderedDict()
+        self._finished_runs: OrderedDict[str, RunStatus] = OrderedDict()
         self._workers = set()
         self._running_count = 0
         self._ready_sequence = 0
@@ -169,6 +197,8 @@ class WorkflowEngine:
             raise TypeError("journal must be SQLiteJournal or None")
         self._journal = journal
         self._dispatch_barrier = None if journal is None else DispatchBarrier(self)
+        self._pending_results: Optional[Tuple[str, List[NodeResult]]] = None
+        self._deferred_stops = None
         self._journal_error: Optional[str] = None
         self._journal_loaded = False
         if journal is not None:
@@ -185,7 +215,7 @@ class WorkflowEngine:
             self._workers_drained.set()
             try:
                 self._restore_journal()
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 self._closed = True
                 self._journal_error = _error_text(exc)
                 raise
@@ -203,6 +233,15 @@ class WorkflowEngine:
     def _record_journal(self, method: str, *args, strict: bool = False) -> None:
         if self._journal is None:
             return
+        if strict:
+            # Reject a reentrant caller before flushing or recording a failure
+            # against the healthy write already in progress.
+            self._journal._check_idle()
+        if self._pending_results is not None:
+            self._flush_results()
+        self._write_journal(method, *args, strict=strict)
+
+    def _write_journal(self, method: str, *args, strict: bool = False) -> None:
         if self._journal_error is not None:
             if strict:
                 raise JournalError(self._journal_error)
@@ -292,6 +331,7 @@ class WorkflowEngine:
             return
         self._driver_error = error
         self._closed = True
+        self._flush_results()
         self._clear_ready_queues()
         for run in tuple(self._runs.values()):
             self._stop_run(run, "scheduler_failed")
@@ -324,21 +364,48 @@ class WorkflowEngine:
         ):
             self._driver_done(self._driver)
 
+    def _needs_driver(self) -> bool:
+        return not self._starting_driver and (
+            self._driver is None or self._driver.done()
+        )
+
     def _check_admission_open(self) -> None:
         self._check_driver()
         if self._closed:
             raise RuntimeError("WorkflowEngine is closed")
+        # A SQLite callback can reenter submit() on the owning loop before
+        # recovery has published previous keys and reserved their resources.
+        if self._journal is not None:
+            if not self._journal_loaded:
+                raise RuntimeError("journal recovery is in progress")
+            self._journal._check_idle()
 
-    def _check_active_run_capacity(self) -> None:
-        if len(self._runs) >= self._max_active_runs:
-            # Eager follow-ups can arrive before the scheduler's next turn.
+    def _check_admission(
+        self, key: Optional[str] = None, fingerprint: Optional[str] = None
+    ) -> Optional[WorkflowRun]:
+        """Return a replay or check capacity after any reentrant cleanup."""
+        self._check_admission_open()
+        if len(self._runs) >= self._max_active_runs and key not in self._submissions:
+            # Retiring SDK inputs can close the engine or submit the same key.
             self._finish_completed_runs()
-            # Retiring inputs can invoke SDK finalizers that close the engine.
             self._check_admission_open()
+        if key is not None:
+            retained = self._submissions.get(key)
+            if retained is not None:
+                if retained[0] != fingerprint:
+                    raise ValueError(
+                        "idempotency_key already belongs to a different workflow"
+                    )
+                return retained[1]
+            if len(self._submissions) >= self._max_idempotency_keys:
+                raise RuntimeError(
+                    "max_idempotency_keys reached; explicitly prune completed keys"
+                )
         if len(self._runs) >= self._max_active_runs:
             raise RuntimeError(
                 "max_active_runs reached; wait for an active run to finish"
             )
+        return None
 
     def describe(self) -> Dict[str, Any]:
         """Return a side-effect-free capability catalog for planners and tooling."""
@@ -362,8 +429,7 @@ class WorkflowEngine:
             },
         }
 
-    def validate(self, workflow: Workflow) -> Dict[str, Any]:
-        """Compile a proposal without starting actions; return its normalized graph."""
+    def _compile(self, workflow: Workflow) -> Tuple[CompiledNode, ...]:
         compiled = compile_workflow(
             workflow,
             self._actions,
@@ -371,20 +437,41 @@ class WorkflowEngine:
             self._max_nodes,
             self._max_input_bytes,
         )
+        if self._journal is not None:
+            for item in compiled:
+                _check_journal_text(item.node_id, "node ID")
+                _check_journal_text(item.action, "action name")
+                if item.action_version is not None:
+                    _check_journal_text(item.action_version, "action version")
+        return compiled
+
+    def _prepare(self, workflow: Workflow) -> Tuple[Workflow, Tuple[CompiledNode, ...]]:
+        """Read subclass fields once for validation, identity and scheduling."""
+        if type(workflow) is not Workflow and isinstance(workflow, Workflow):
+            # A computed node sequence can grow between the count and iteration.
+            # Capture at most one extra node so compilation can report overflow.
+            limit = min(self._max_nodes + 1, sys.maxsize)
+            nodes = tuple(islice(workflow.nodes, limit))
+            workflow = Workflow(nodes, workflow.failure_policy, workflow.timeout)
+        return workflow, self._compile(workflow)
+
+    def validate(self, workflow: Workflow) -> Dict[str, Any]:
+        """Compile a proposal without starting actions; return its normalized graph."""
+        workflow, compiled = self._prepare(workflow)
         return {
             "failure_policy": workflow.failure_policy.value,
             "timeout": workflow.timeout,
             "nodes": [
                 {
-                    "node_id": item.node.node_id,
-                    "action": item.node.action,
+                    "node_id": item.node_id,
+                    "action": item.action,
                     "action_version": item.action_version,
-                    "inputs": describe_inputs(item.node.inputs),
+                    "inputs": describe_inputs(item.inputs),
                     "after": list(item.dependencies),
                     "claims": {claim.resource: claim.units for claim in item.claims},
-                    "priority": item.node.priority,
-                    "timeout": item.node.timeout,
-                    "stop_timeout": item.node.stop_timeout,
+                    "priority": item.priority,
+                    "timeout": item.timeout,
+                    "stop_timeout": item.stop_timeout,
                 }
                 for item in compiled
             ],
@@ -401,50 +488,44 @@ class WorkflowEngine:
         self._check_loop()
         # A completed task's callback may still be queued. Observe failure before
         # admitting another command or replacing the driver reference.
-        self._check_admission_open()
         if idempotency_key is not None:
-            _name(idempotency_key, "idempotency_key")
-        compiled = None
-        fingerprint = None
-        if idempotency_key is not None:
-            compiled = compile_workflow(
-                workflow,
-                self._actions,
-                self._resources,
-                self._max_nodes,
-                self._max_input_bytes,
-            )
             self._check_admission_open()
-            fingerprint = submission_fingerprint(workflow, compiled)
-            retained = self._submissions.get(idempotency_key)
-            if retained is not None:
-                if retained[0] != fingerprint:
-                    raise ValueError(
-                        "idempotency_key already belongs to a different workflow"
-                    )
-                return retained[1]
-            if len(self._submissions) >= self._max_idempotency_keys:
-                raise RuntimeError(
-                    "max_idempotency_keys reached; explicitly prune completed keys"
-                )
-        self._check_active_run_capacity()
-        if compiled is None:
-            compiled = compile_workflow(
-                workflow,
-                self._actions,
-                self._resources,
-                self._max_nodes,
-                self._max_input_bytes,
-            )
-            # A validator can invoke lifecycle APIs or submit follow-up work.
-            self._check_admission_open()
-            self._check_active_run_capacity()
+            idempotency_key = _name(idempotency_key, "idempotency_key")
+            if self._journal is not None:
+                _check_journal_text(idempotency_key, "idempotency_key")
+        else:
+            self._check_admission()
+        workflow, compiled = self._prepare(workflow)
+        return self._admit(workflow, compiled, idempotency_key)
+
+    def _admit(
+        self,
+        workflow: Union[Workflow, WorkflowSettings],
+        compiled: Tuple[CompiledNode, ...],
+        idempotency_key: Optional[str] = None,
+    ) -> WorkflowRun:
+        """Start an already checked plan on this engine's loop."""
+        fingerprint = (
+            submission_fingerprint(workflow, compiled)
+            if idempotency_key is not None
+            else None
+        )
+        # Validators can submit work. Avoid building a second handle on replay.
+        replay = self._check_admission(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         run = WorkflowRun(self, workflow, compiled, idempotency_key)
+        # The loop's future factory can also reenter submit() during construction.
+        replay = self._check_admission(idempotency_key, fingerprint)
+        if replay is not None:
+            return replay
         self._record_journal("_admit", run, compiled, fingerprint, strict=True)
         self._runs[run.run_id] = run
         self._idle.clear()
         if idempotency_key is not None:
             self._submissions[idempotency_key] = (fingerprint, run)
+            self._protected_key_count += 1
+            self._prune_queue.append(idempotency_key)
         try:
             for item in compiled:
                 if not item.dependencies:
@@ -453,9 +534,7 @@ class WorkflowEngine:
                 run._deadline_timer = self._loop.call_at(
                     run._deadline, self._expire_run, run
                 )
-            if not self._starting_driver and (
-                self._driver is None or self._driver.done()
-            ):
+            if self._needs_driver():
                 self._starting_driver = True
                 try:
                     self._driver = self._spawn(self._schedule())
@@ -478,11 +557,16 @@ class WorkflowEngine:
                 else:
                     log_error("%s", error)
                 return run
-            self._stop_run(run, "scheduler_start_failed")
-            self._finish_run(run)
-            if idempotency_key is not None:
-                self._record_journal("_prune_keys", (idempotency_key,), strict=True)
-                self._submissions.pop(idempotency_key)
+            try:
+                self._stop_run(run, "scheduler_start_failed")
+                self._finish_run(run)
+                if idempotency_key is not None:
+                    self._discard_rejected_key(idempotency_key)
+            finally:
+                # A task factory can submit other runs before rejecting the
+                # driver they rely on. Their callers still need a result.
+                if self._runs and self._needs_driver():
+                    self._fail_scheduler("scheduler startup failed with pending runs")
             raise
         self._wake.set()
         return run
@@ -490,9 +574,42 @@ class WorkflowEngine:
     def get_run_by_key(self, idempotency_key: str) -> Optional[WorkflowRun]:
         """Look up a retained run, including after the engine has closed."""
         self._check_loop()
-        _name(idempotency_key, "idempotency_key")
+        idempotency_key = _name(idempotency_key, "idempotency_key")
         retained = self._submissions.get(idempotency_key)
         return None if retained is None else retained[1]
+
+    @property
+    def _prunable_key_count(self) -> int:
+        return len(self._submissions) - self._protected_key_count
+
+    def _discard_rejected_key(self, key: str) -> None:
+        self._record_journal("_prune_keys", (key,), strict=True)
+        del self._submissions[key]
+        try:
+            self._prune_queue.remove(key)
+        except ValueError:
+            # A startup callback may have pruned past this run before its
+            # rejection made it eligible. Remove it from the released keys.
+            for index, (_, candidate) in enumerate(self._released_keys):
+                if candidate == key:
+                    self._released_keys.pop(index)
+                    heapq.heapify(self._released_keys)
+                    return
+            raise
+
+    def _allow_key_pruning(self, run: WorkflowRun) -> None:
+        # Completing the waiter can synchronously confirm the last operation
+        # and even reuse this key. Count each handle at most once.
+        if run._key_released:
+            return
+        run._key_released = True
+        self._protected_key_count -= 1
+        # A skipped key predates every queued key. Restore only this one,
+        # ordered by submission even if confirmations arrive out of order.
+        key = run.idempotency_key
+        order = self._skipped_keys.pop(key, None)
+        if order is not None:
+            heapq.heappush(self._released_keys, (order, key))
 
     def prune_idempotency_keys(self, keep_last: int = 1000) -> int:
         """Forget old settled submissions, explicitly allowing those keys to run again.
@@ -503,26 +620,69 @@ class WorkflowEngine:
         it is forgotten in memory; unkeyed audit records can be pruned separately.
         """
         self._check_loop()
-        if (
-            isinstance(keep_last, bool)
-            or not isinstance(keep_last, int)
-            or keep_last < 0
-        ):
-            raise ValueError("keep_last must be a nonnegative integer")
-        if len(self._submissions) <= keep_last:
+        keep_last = _nonnegative_int(keep_last, "keep_last")
+        eligible = self._prunable_key_count
+        count = eligible - keep_last
+        if count <= 0:
             return 0
-        uncertain = {run.run_id for run, _ in self._quarantined.values()}
-        eligible = [
-            key
-            for key, (_, run) in self._submissions.items()
-            if run.done and run.run_id not in uncertain
-        ]
-        removed = eligible[: max(0, len(eligible) - keep_last)]
-        if removed:
+        # Detach the entire committed batch before releasing handles. Cleanup
+        # callbacks may immediately reuse the keys.
+        queue = self._prune_queue
+        released = self._released_keys
+        all_queued_eligible = len(queue) + len(released) == eligible
+        if all_queued_eligible and not released:
+            # All protected keys are already in the skipped prefix.
+            if self._journal is not None:
+                keys = (queue[0],) if count == 1 else tuple(islice(queue, count))
+                self._record_journal("_prune_keys", keys, strict=True)
+            retired = [self._submissions.pop(queue.popleft()) for _ in range(count)]
+            return len(retired)
+        # Each key leaves the queue exactly once. When a protected key
+        # becomes eligible later, its original position wins over this queue.
+        older = min(count, len(released))
+        queued = count - older
+        if all_queued_eligible and self._journal is None:
+            # No write can reject this batch. Retire the older releases and
+            # the queue prefix directly, keeping both sets of handles alive.
+            retired = [
+                self._submissions.pop(heapq.heappop(released)[1])
+                for _ in range(older)
+            ]
+            for _ in range(queued):
+                retired.append(self._submissions.pop(queue.popleft()))
+            return len(retired)
+        removed = []
+        skipped = []
+        if queued and all_queued_eligible:
+            removed.extend(islice(queue, queued))
+        elif queued:
+            for key in queue:
+                if self._submissions[key][1]._key_prunable:
+                    removed.append(key)
+                    if len(removed) == queued:
+                        break
+                else:
+                    skipped.append(key)
+        # Stage older releases in submission order. A rejected journal write
+        # must leave these candidates available to the next pruning call.
+        selected = []
+        try:
+            for _ in range(older):
+                selected.append(heapq.heappop(released))
+            if selected:
+                removed = [key for _, key in selected] + removed
             self._record_journal("_prune_keys", removed, strict=True)
-        for key in removed:
-            del self._submissions[key]
-        return len(removed)
+        except BaseException:
+            for item in selected:
+                heapq.heappush(released, item)
+            raise
+        for _ in range(queued + len(skipped)):
+            queue.popleft()
+        for key in skipped:
+            self._skipped_keys[key] = self._skip_sequence
+            self._skip_sequence += 1
+        retired = [self._submissions.pop(key) for key in removed]
+        return len(retired)
 
     def scheduler_snapshot(self) -> Dict[str, Any]:
         """Read JSON-compatible counts, resource owners/queues and key retention.
@@ -547,13 +707,13 @@ class WorkflowEngine:
             },
             "quarantined": {
                 operation: {
-                    "run_id": run.run_id,
+                    "run_id": owner.run_id,
                     "node_id": node_id,
                     "claims": {
                         claim.resource: claim.units for claim in self._leases[operation]
                     },
                 }
-                for operation, (run, node_id) in self._quarantined.items()
+                for operation, (owner, node_id) in self._quarantined.items()
             },
         }
 
@@ -564,18 +724,38 @@ class WorkflowEngine:
         never resends a command or changes its historical UNKNOWN outcome.
         """
         self._check_loop()
-        _name(evidence, "quiescence evidence")
-        if operation_id not in self._quarantined:
-            raise KeyError(operation_id)
+        evidence = _name(evidence, "quiescence evidence")
+        if self._journal is not None:
+            _check_journal_text(evidence, "quiescence evidence")
+        if type(operation_id) is not str:
+            if not isinstance(operation_id, str):
+                raise KeyError(operation_id)
+            operation_id = str.__str__(operation_id)
+        owner, node_id = self._quarantined[operation_id]
         if operation_id in self._draining:
             raise RuntimeError(
                 "adapter is still draining; cannot release its resources"
             )
-        run, node_id = self._quarantined[operation_id]
-        self._record_journal("_reconcile", run.run_id, node_id, evidence, strict=True)
-        self._quarantined.pop(operation_id)
+        run = owner.handle()
+        if self._journal is not None:
+            # Evicting feedback can reenter here before _complete_node writes
+            # UNKNOWN and any skipped successors. The context stays attached
+            # through that commit, even if every node is already terminal.
+            if run is not None and node_id in run._contexts:
+                raise JournalInUse("operation outcome is still being recorded")
+            last = owner.remaining == 1 and (run is None or not run._unfinished)
+            self._record_journal(
+                "_reconcile", owner.run_id, node_id, evidence, last, strict=True
+            )
+        del self._quarantined[operation_id]
+        owner.remaining -= 1
+        if not owner.remaining and run is not None:
+            run._confirmations = None
+            if run.idempotency_key is not None and run.done:
+                self._allow_key_pruning(run)
         self._release(operation_id)
-        run._emit(node_id, "reconciled", {"evidence": evidence})
+        if run is not None:
+            run._emit(node_id, "reconciled", {"evidence": evidence})
         self._wake.set()
 
     async def aclose(self, timeout: Optional[float] = None) -> None:
@@ -649,7 +829,7 @@ class WorkflowEngine:
         if run._results[node_id].status.terminal:
             return
         run._transition(node_id, NodeStatus.CANCELLING, error=reason)
-        budget = run._by_id[node_id].node.stop_timeout
+        budget = run._by_id[node_id].stop_timeout
         if budget is None:
             budget = self._stop_timeout
         if budget is not None:
@@ -687,9 +867,17 @@ class WorkflowEngine:
         for node_id in run._results:
             self._stop_node(run, node_id, reason, settlements=settlements)
         if settlements:
-            self._record_settlements(run, settlements)
+            if self._journal._writing:
+                # A callback can cancel during dispatch or checkpoint commit.
+                # Stop immediately, but record unstarted nodes after the write.
+                if self._deferred_stops is None:
+                    self._deferred_stops = deque()
+                self._deferred_stops.append((run, settlements))
+            else:
+                self._record_settlements(run, settlements)
         if not self._closed:
-            self._wake_waiters(wake_queues)
+            for queue in wake_queues:
+                self._wake_waiter(queue)
         self._wake.set()
 
     def _discard_ready_nodes(self, run: WorkflowRun) -> List[ReadyQueue]:
@@ -746,19 +934,23 @@ class WorkflowEngine:
 
     def _release(self, operation_id: str) -> None:
         claims = self._leases.pop(operation_id)
+        # A waiter can claim several resources. Return all units before
+        # checking any queue head against the new capacities.
         for claim in claims:
             self._used[claim.resource] -= claim.units
-        self._wake_waiters(self._resource_waiters[claim.resource] for claim in claims)
+        for claim in claims:
+            self._wake_waiter(self._resource_waiters[claim.resource])
 
     def _can_start(self, entry: ReadyEntry) -> bool:
         item = entry[2].item
         assert item is not None
-        return all(
-            self._resource_waiters[claim.resource].peek() is entry
-            and self._used[claim.resource] + claim.units
-            <= self._resources[claim.resource].capacity
-            for claim in item.claims
-        )
+        for claim in item.claims:
+            name = claim.resource
+            if self._resource_waiters[name].peek() is not entry:
+                return False
+            if self._used[name] + claim.units > self._resources[name].capacity:
+                return False
+        return True
 
     def _queue_candidate(self, entry: ReadyEntry) -> None:
         ready_node = entry[2]
@@ -766,25 +958,22 @@ class WorkflowEngine:
             self._ready_heap.push(entry)
             ready_node.dispatch_queued = True
 
-    def _wake_waiters(self, queues: Iterable[ReadyQueue]) -> None:
-        if self._driver_error is not None:
-            return
-        for queue in queues:
-            entry = queue.peek()
-            if entry is not None:
-                self._queue_candidate(entry)
+    def _wake_waiter(self, queue: ReadyQueue) -> None:
+        entry = queue.peek()
+        if entry is not None and self._driver_error is None:
+            self._queue_candidate(entry)
 
     def _make_ready(self, run: WorkflowRun, item: CompiledNode) -> None:
         if self._closed:
             return
-        node_id = item.node.node_id
+        node_id = item.node_id
         run._transition(node_id, NodeStatus.READY)
         # Evicting a feedback event can run an SDK finalizer that stops the run.
         if self._closed or run._results[node_id].status != NodeStatus.READY:
             return
         self._ready_sequence += 1
         ready_node = ReadyNode(run, item)
-        entry = (-item.node.priority, self._ready_sequence, ready_node)
+        entry = (-item.priority, self._ready_sequence, ready_node)
         run._ready_entries[node_id] = entry
         for claim in item.claims:
             self._resource_waiters[claim.resource].push(entry)
@@ -807,17 +996,12 @@ class WorkflowEngine:
             if settlements is None:
                 settlements = []
             settlements.append(run._results[node_id])
-        run._unfinished -= 1
-        if not propagate or node_id not in run._successors:
-            if run._unfinished == 0:
-                self._finished_runs[run.run_id] = run
-            if not deferred and settlements:
-                self._record_settlements(run, settlements)
-            return
-        completed = deque([node_id])
         # Visit affected graph edges once, rather than rescanning an entire DAG
         # after each completion. Iteration also supports very deep workflows.
         try:
+            if not propagate or node_id not in run._successors:
+                return
+            completed = deque([node_id])
             while completed:
                 predecessor = completed.popleft()
                 succeeded = run._results[predecessor].status == NodeStatus.SUCCEEDED
@@ -836,57 +1020,103 @@ class WorkflowEngine:
                         )
                         if self._journal is not None:
                             settlements.append(run._results[successor])
-                        run._unfinished -= 1
                         completed.append(successor)
         finally:
             # Confirmed outcomes must reach disk even if successor admission
             # fails. Recovery must not see a finished run with running nodes.
-            if run._unfinished == 0:
-                self._finished_runs[run.run_id] = run
             if not deferred and settlements:
                 self._record_settlements(run, settlements)
+            elif settlements is None and not run._unfinished and not run.done:
+                self._finished_runs[run.run_id] = self._outcome(run)
 
-    def _record_settlements(self, run: WorkflowRun, results) -> None:
+    def _flush_results(self, *, keep_run_id: Optional[str] = None) -> None:
+        """Drain a partial batch before switching runs, writes or scheduler turns."""
+        if self._pending_results is None:
+            return
+        run_id, results = self._pending_results
+        if run_id != keep_run_id:
+            self._pending_results = None
+            self._write_journal("_settle_many", run_id, results, None)
+
+    def _flush_deferred_stops(self) -> None:
+        while self._deferred_stops:
+            run, results = self._deferred_stops.popleft()
+            self._record_settlements(run, results)
+
+    def _record_settlements(self, run: WorkflowRun, results: List[NodeResult]) -> None:
+        # Successor admission can reenter cancellation while a predecessor's
+        # settlement is still being assembled. Count records handed to the
+        # journal, not just in-memory transitions, before finishing on disk.
+        run._unrecorded -= len(results)
+        outcome = self._outcome(run) if not run._unrecorded else None
+        # Only adjacent successes in one run may wait for the scheduler. No
+        # transaction spans a yield. A run's last result always commits now.
+        limit = self._journal._result_batch_size
+        if (
+            limit > 1
+            and len(results) == 1
+            and results[0].status is NodeStatus.SUCCEEDED
+            and self._driver_error is None
+            and self._journal_error is None
+        ):
+            self._flush_results(keep_run_id=run.run_id)
+            if self._pending_results is not None:
+                _, pending = self._pending_results
+                self._pending_results = None
+                pending.extend(results)
+                results = pending
+            if outcome is None and len(results) < limit and self._journal_error is None:
+                self._pending_results = (run.run_id, results)
+                return
         if len(results) == 1:
-            self._record_journal("_settle", run.run_id, results[0])
+            self._record_journal("_settle", run.run_id, results[0], outcome)
         else:
-            self._record_journal("_settle_many", run.run_id, results)
+            self._record_journal("_settle_many", run.run_id, results, outcome)
+        if outcome is not None:
+            self._finished_runs[run.run_id] = outcome
+
+    @staticmethod
+    def _outcome(run: WorkflowRun) -> RunStatus:
+        return _run_status({result.status for result in run._results.values()})
 
     def _finish_run(self, run: WorkflowRun) -> None:
-        self._finished_runs.pop(run.run_id, None)
+        # A failed scheduler may retire a run without another scheduler turn.
+        if self._deferred_stops:
+            self._flush_deferred_stops()
+        # Retiring SDK inputs can reenter admission and finish other graphs.
+        outcome = self._finished_runs.pop(run.run_id, None)
         if run._deadline_timer is not None:
             run._deadline_timer.cancel()
-        statuses = {result.status for result in run._results.values()}
-        if NodeStatus.UNKNOWN in statuses:
-            run._status = RunStatus.NEEDS_ATTENTION
-        elif statuses.intersection({NodeStatus.FAILED, NodeStatus.TIMED_OUT}):
-            run._status = RunStatus.FAILED
-        elif run._cancelled or NodeStatus.CANCELLED in statuses:
-            run._status = RunStatus.CANCELLED
-        else:
-            run._status = RunStatus.SUCCEEDED
-        if self._journal is not None:
-            self._record_journal("_finish", run.run_id, run._status)
+        run._status = outcome or self._outcome(run)
         self._runs.pop(run.run_id)
-        # Definitions may contain large input data; handles only retain results
-        # and bounded events after completion. Only explicit submission keys and
-        # unresolved operations retain completed runs inside the engine.
+        # Definitions may contain large input data. Completed handles only
+        # retain results and bounded events.
         run._by_id.clear()
         run._remaining_dependencies.clear()
         run._successors.clear()
         run._ready_entries.clear()
         run._contexts.clear()
+        if (
+            run._confirmations is not None
+            and run.idempotency_key is None
+            and self._journal is not None
+            and self._journal_error is None
+            and not run._unrecorded
+        ):
+            # The journal can answer get_run() even after the caller drops
+            # its handle. Keep strong references when durable writes failed.
+            run._confirmations.release_results()
         run._done.set_result(None)
+        if run.idempotency_key is not None and run._confirmations is None:
+            self._allow_key_pruning(run)
         if not self._runs:
             self._idle.set()
 
     def _finish_completed_runs(self) -> None:
         """Retire terminal graphs without scanning unrelated running adapters."""
         while self._finished_runs:
-            # Remove first: releasing SDK inputs can reenter admission and finish
-            # other queued graphs before this call resumes.
-            _, run = self._finished_runs.popitem(last=False)
-            self._finish_run(run)
+            run_id = next(iter(self._finished_runs))
+            self._finish_run(self._runs[run_id])
 
     async def _schedule(self) -> None:
         try:
@@ -918,6 +1148,10 @@ class WorkflowEngine:
 
     def _advance_scheduler(self) -> bool:
         """Advance a bounded turn; report whether ready work needs another turn."""
+        if self._pending_results is not None:
+            self._flush_results()
+        if self._deferred_stops:
+            self._flush_deferred_stops()
         self._finish_completed_runs()
 
         if self._journal_error is not None:
@@ -939,7 +1173,7 @@ class WorkflowEngine:
             # Waiting graphs have their own timers. Check only this candidate
             # before reserving anything, even if the loop delayed its timer.
             self._check_run_deadline(run)
-            node_id = item.node.node_id
+            node_id = item.node_id
             if run._ready_entries.get(node_id) is not entry or not self._can_start(entry):
                 continue
             context = ActionContext(
@@ -966,9 +1200,8 @@ class WorkflowEngine:
                 self._resource_waiters[claim.resource].pop()
             # Publish once queue and lease accounting are coherent for callbacks.
             run._transition(node_id, NodeStatus.RUNNING, started_at=time.time())
-            self._wake_waiters(
-                self._resource_waiters[claim.resource] for claim in item.claims
-            )
+            for claim in item.claims:
+                self._wake_waiter(self._resource_waiters[claim.resource])
             try:
                 worker = self._spawn(self._execute(run, item, context))
             except Exception as exc:
@@ -1008,12 +1241,12 @@ class WorkflowEngine:
         if context.operation_id in self._draining:
             self._draining.remove(context.operation_id)
             context._finish()
-            run._contexts.pop(item.node.node_id, None)
+            run._contexts.pop(item.node_id, None)
             self._running_count -= 1
-            run._emit(item.node.node_id, "adapter_drained")
+            run._emit(item.node_id, "adapter_drained")
             self._wake.set()
         exception = None if worker.cancelled() else worker.exception()
-        if run._results[item.node.node_id].status.terminal:
+        if run._results[item.node_id].status.terminal:
             if exception is not None or worker.cancelled():
                 # The action outcome can be confirmed before successor admission
                 # fails. Preserve that outcome and stop the remaining scheduler
@@ -1042,10 +1275,9 @@ class WorkflowEngine:
     async def _execute(
         self,
         run: WorkflowRun,
-        item: CompiledNode,
+        node: CompiledNode,
         context: ActionContext,
     ) -> None:
-        node = item.node
         timer = None
         node_deadline = None
         output = None
@@ -1071,7 +1303,7 @@ class WorkflowEngine:
                 status = NodeStatus.CANCELLED
                 error = context.cancel_reason
             else:
-                outcome = await self._invoke_action(run, item, context, node_deadline)
+                outcome = await self._invoke_action(run, node, context, node_deadline)
                 if isinstance(outcome, ActionOutcome):
                     status, output, error = (
                         outcome.status,
@@ -1123,7 +1355,7 @@ class WorkflowEngine:
                 and self._loop.time() >= context._stop_deadline
             ):
                 self._stop_confirmation_expired(run, node.node_id, context)
-            self._settle(run, item, context, status, output=output, error=error)
+            self._settle(run, node, context, status, output=output, error=error)
         except (Exception, asyncio.CancelledError) as exc:
             # Keep accounting faults inside the owned coroutine. In particular,
             # an eager factory can fail before returning its already-done Task.
@@ -1137,18 +1369,21 @@ class WorkflowEngine:
     async def _invoke_action(
         self,
         run: WorkflowRun,
-        item: CompiledNode,
+        node: CompiledNode,
         context: ActionContext,
         node_deadline: Optional[float],
     ) -> Any:
         """Return expected validation/cancellation outcomes before final accounting."""
-        node = item.node
-        inputs = resolve_inputs(
-            node.inputs,
-            {key: run._results[key].output for key in item.dependencies},
-        )
-        if self._max_input_bytes is not None:
-            inputs = _snapshot(inputs, max_bytes=self._max_input_bytes)
+        if node.input_sources:
+            inputs = resolve_inputs(
+                node.inputs,
+                {key: run._results[key].output for key in node.input_sources},
+                max_bytes=self._max_input_bytes,
+            )
+        else:
+            # Literal inputs already passed the byte limit at admission.
+            # Ordering dependencies never contribute data to the payload.
+            inputs = _copy_payload(node.inputs)
         action = self._actions[node.action]
         if action.input_schema is not None:
             inputs = action.input_schema.validate(inputs)
@@ -1169,11 +1404,19 @@ class WorkflowEngine:
             )
             if commit_error is not None:
                 return ActionOutcome.failed("JournalError: " + commit_error)
+            # The dispatch commit may have released several different runs.
+            # Check budgets after any synchronous write for the preceding run.
+            if self._pending_results is not None:
+                self._flush_results(keep_run_id=run.run_id)
             self._check_run_deadline(run)
             if node_deadline is not None and self._loop.time() >= node_deadline:
                 self._expire_node(run, node.node_id)
             if context.cancel_requested:
                 return ActionOutcome.cancelled(context.cancel_reason)
+            # A peer released by the same commit may already have failed a
+            # journal write. The cooperative stop callback runs next turn.
+            if self._journal_error is not None:
+                return ActionOutcome.failed(self._journal_error)
         context._handler_started = True
         result = await action.handler(context, inputs)
         if isinstance(result, ActionOutcome):
@@ -1209,7 +1452,7 @@ class WorkflowEngine:
     def _settle(
         self,
         run: WorkflowRun,
-        item: CompiledNode,
+        node: CompiledNode,
         context: ActionContext,
         status: NodeStatus,
         *,
@@ -1217,7 +1460,6 @@ class WorkflowEngine:
         error: Optional[str] = None,
         draining: bool = False,
     ) -> None:
-        node = item.node
         if run._results[node.node_id].status.terminal:
             return
         stop_timer = self._stop_timers.pop(context.operation_id, None)
@@ -1232,8 +1474,11 @@ class WorkflowEngine:
             else:
                 status = NodeStatus.CANCELLED
             error = error or context.cancel_reason
+        if self._journal is not None and error is not None:
+            error = _journal_diagnostic(error)
         if status == NodeStatus.UNKNOWN:
-            self._quarantined[context.operation_id] = (run, node.node_id)
+            owner = run._hold_operations()
+            self._quarantined[context.operation_id] = (owner, node.node_id)
         else:
             self._release(context.operation_id)
         if not draining:

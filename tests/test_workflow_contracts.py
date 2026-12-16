@@ -42,6 +42,166 @@ async def echo(context, inputs):
     return inputs
 
 
+def test_registration_keeps_the_checked_capacity_handler_and_action_version():
+    overrides = {}
+
+    class ConfiguredResource(Resource):
+        def __getattribute__(self, name):
+            return overrides.get(name, super().__getattribute__(name))
+
+    class ConfiguredAction(Action):
+        def __getattribute__(self, name):
+            return overrides.get(name, super().__getattribute__(name))
+
+    async def alternate(context, inputs):
+        return "redirected"
+
+    async def scenario():
+        action = ConfiguredAction("read", echo, (ResourceClaim("cam"),), version="v1")
+        graph = Workflow((Node("n", "read", {"id": 1}),))
+        async with WorkflowEngine([action], [ConfiguredResource("cam")]) as engine:
+            catalog = engine.describe()
+            run = engine.submit(graph, idempotency_key="cycle")
+            overrides.update(capacity=8, claims=(), handler=alternate, version="v2")
+            assert (await run.wait(1)).nodes["n"].output == {"id": 1}
+            assert engine.describe() == catalog
+            assert engine.validate(graph)["nodes"][0]["claims"] == {"cam": 1}
+            assert engine.submit(graph, idempotency_key="cycle") is run
+
+    asyncio.run(scenario())
+
+
+def test_a_dynamic_claim_uses_one_resource_for_duplicate_detection_and_merging():
+    names = []
+
+    class ConfiguredClaim(ResourceClaim):
+        def __getattribute__(self, name):
+            if name == "resource" and names:
+                return names.pop(0)
+            return super().__getattribute__(name)
+
+    claim = ConfiguredClaim("other")
+    names.append("camera")
+    engine = WorkflowEngine(
+        [Action("read", echo, (claim,))], [Resource("camera"), Resource("other")]
+    )
+    assert engine.describe()["actions"]["read"]["claims"] == {"camera": 1}
+
+
+def test_resource_and_dependency_identity_use_the_stored_text():
+    class SdkName(str):
+        def __hash__(self):
+            return hash((type(self), str.__str__(self)))
+
+        def __eq__(self, other):
+            return type(self) is type(other) and str.__eq__(self, other)
+
+    name = SdkName("arm")
+    with pytest.raises(ValueError, match="duplicate resource"):
+        WorkflowEngine([], [Resource("arm"), Resource(name)])
+    with pytest.raises(ValueError, match="duplicate resource claim"):
+        WorkflowEngine(
+            [Action("move", echo, (ResourceClaim(name), ResourceClaim("arm")))],
+            [Resource("arm")],
+        )
+    engine = WorkflowEngine(
+        [Action("move", echo, (ResourceClaim(name),))], [Resource(name, 2)]
+    )
+    workflow = Workflow(
+        (
+            Node(SdkName("read"), "move"),
+            Node(
+                "next",
+                "move",
+                inputs={"value": OutputRef(SdkName("read"))},
+                after=(SdkName("read"),),
+                claims=(ResourceClaim("arm", 2),),
+            ),
+        )
+    )
+    node = engine.validate(workflow)["nodes"][1]
+    assert node["claims"] == {"arm": 2}
+    assert node["after"] == ["read"]
+    assert node["inputs"]["value"]["$output"]["node_id"] == "read"
+
+
+@pytest.mark.parametrize("limit", [None, 128])
+@pytest.mark.parametrize("with_schema", [False, True])
+def test_node_subclass_selects_action_before_version_and_claims(limit, with_schema):
+    class RoutedNode(Node):
+        def __post_init__(self):
+            super().__post_init__()
+            object.__setattr__(self, "action", self.inputs["config"]["operation"])
+
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def save(context, inputs):
+            calls.append(context.node_id)
+            entered.set()
+            await asyncio.wait_for(release.wait(), 2)
+
+        routed = RoutedNode("routed", "read", {"config": {"operation": "read"}})
+        routed.inputs["config"]["operation"] = "save"
+        graph = Workflow((Node("first", "save"), routed))
+        read_schema = RequestSchema({}) if with_schema else None
+        save_schema = RequestSchema({}, allow_extra=True) if with_schema else None
+        async with WorkflowEngine(
+            [
+                Action("read", echo, version="reader", input_schema=read_schema),
+                Action(
+                    "save",
+                    save,
+                    (ResourceClaim("disk"),),
+                    version="writer",
+                    input_schema=save_schema,
+                ),
+            ],
+            [Resource("disk")],
+            max_input_bytes_per_node=limit,
+        ) as engine:
+            preview = engine.validate(graph)["nodes"][1]
+            assert preview["action"] == "save"
+            assert preview["action_version"] == "writer"
+            assert preview["claims"] == {"disk": 1}
+            run = engine.submit(graph, idempotency_key="save-both")
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                assert calls == ["first"]
+                assert run.snapshot().nodes["routed"].status is NodeStatus.READY
+                assert engine.resource_snapshot()["resources"]["disk"]["used"] == 1
+            finally:
+                release.set()
+            assert (await run.wait(1)).status is RunStatus.SUCCEEDED
+            assert calls == ["first", "routed"]
+            plain = Workflow((graph.nodes[0], Node("routed", "save", routed.inputs)))
+            assert engine.submit(plain, idempotency_key="save-both") is run
+
+    asyncio.run(scenario())
+
+
+def test_empty_node_inputs_are_isolated_and_iterable_fields_still_validate():
+    inputs = {}
+    claim = ResourceClaim("arm")
+    node = Node("n", "echo", inputs, after=iter(["prep"]), claims=iter([claim]))
+    inputs["late"] = 1
+    assert node.inputs == {}
+    assert node.after == ("prep",)
+    assert node.claims == (claim,)
+
+    class HiddenInputs(dict):
+        def __bool__(self):
+            return False
+
+    with pytest.raises(TypeError, match="finite JSON"):
+        Node("n", "echo", HiddenInputs(value=object()))
+    with pytest.raises(TypeError, match="sequence of node IDs"):
+        Node("n", "echo", after="prep")
+    with pytest.raises(TypeError, match="ResourceClaim"):
+        Node("n", "echo", claims=("arm",))
+
+
 @pytest.mark.skipif(
     not hasattr(asyncio, "eager_task_factory"), reason="requires eager task support"
 )
@@ -314,6 +474,35 @@ def test_async_limits_capture_base_integers_before_comparing_or_charging(field):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("limit", [None, 128])
+def test_submission_keeps_the_captured_path_of_a_dynamic_reference(limit):
+    path = ["first"]
+
+    class CurrentField(OutputRef):
+        def __getattribute__(self, name):
+            if name == "path":
+                return tuple(path)
+            return super().__getattribute__(name)
+
+    async def scenario():
+        source = Node("read", "echo", {"first": 1, "second": 2})
+        target = Node("use", "echo")
+        target.inputs["value"] = CurrentField("read")
+        graph = Workflow((source, target))
+        async with WorkflowEngine(
+            [Action("echo", echo)], max_input_bytes_per_node=limit
+        ) as engine:
+            run = engine.submit(graph, idempotency_key="captured")
+            path[0] = "second"
+            assert (await run.wait(1)).nodes["use"].output == {"value": 1}
+            with pytest.raises(ValueError, match="different workflow"):
+                engine.submit(graph, idempotency_key="captured")
+            target.inputs["value"] = OutputRef("read", ("first",))
+            assert engine.submit(graph, idempotency_key="captured") is run
+
+    asyncio.run(scenario())
+
+
 def test_schema_mutated_output_reference_is_rechecked_before_admission():
     class MutatingSchema(RequestSchema):
         def validate_template(self, values, *, is_deferred):
@@ -564,7 +753,16 @@ def test_known_invalid_output_reference_is_rejected_before_any_device_io(path):
             workflow = Workflow(
                 (
                     Node("detect", "detect"),
-                    Node("use", "echo", {"value": OutputRef("detect", path)}),
+                    # Sharing one dependency must not hide an invalid later path.
+                    Node(
+                        "use",
+                        "echo",
+                        {
+                            "frame": OutputRef("detect", ("frame",)),
+                            "value": OutputRef("detect", path),
+                        },
+                        after=("detect",),
+                    ),
                 )
             )
             with pytest.raises(ValueError, match="invalid output reference"):
