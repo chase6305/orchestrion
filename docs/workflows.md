@@ -387,8 +387,9 @@ last outstanding operation is confirmed. A rollback discards cached counts.
 If trimming removes fewer rows than required, the associated write fails.
 
 Engine key pruning commits the entire batch in one transaction. Both journal
-modes release larger groups with one update when they fit SQLite's parameter
-limit. If any key fails to clear, the whole batch stays available for replay.
+modes group larger removals into updates of at most 256 keys, subject to
+SQLite's parameter limit. If any key fails to clear, the whole batch stays
+available for replay.
 `journal.prune_completed_runs(keep_last=...)`
 retains the newest eligible runs by submission order. It looks up completed
 unkeyed records directly and checks their operations against the recovery

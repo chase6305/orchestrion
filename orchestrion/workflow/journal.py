@@ -40,6 +40,7 @@ except ImportError:
 _APPLICATION_ID = 0x4F524348
 _VERSION = 1
 _MAX_ROWID = (1 << 63) - 1
+_MAX_KEYS_PER_UPDATE = 256
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _ENCODER = json.JSONEncoder(allow_nan=False, separators=(",", ":"), ensure_ascii=True)
 _STATUS_DETAILS = {
@@ -147,6 +148,11 @@ def _has_reconciliation(timestamp: Any, evidence: Any) -> bool:
 def _history_offset(value: int, label: str) -> int:
     """Larger cursors and offsets already cover every generated SQLite row ID."""
     return min(_nonnegative_int(value, label), _MAX_ROWID)
+
+
+def _placeholders(count: int) -> str:
+    """Bind a nonempty group that fits the connection's variable limit."""
+    return "?," * (count - 1) + "?"
 
 
 def _wal_reset_fixed(version: tuple) -> bool:
@@ -653,30 +659,33 @@ class SQLiteJournal:
             if last:
                 self._event_counts.pop(run_id, None)
 
-    def _placeholders(self, count: int) -> Optional[str]:
-        """Bind one nonempty list if it fits this connection's variable limit."""
-        limit = (
-            self._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
-            if hasattr(self._db, "getlimit")
-            else 999  # SQLite's historical default on older Python builds.
-        )
-        return "?," * (count - 1) + "?" if 0 < count <= limit else None
+    def _variable_limit(self) -> int:
+        if hasattr(self._db, "getlimit"):
+            return self._db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        return 999  # SQLite's historical default on older Python builds.
 
     def _prune_keys(self, keys: Sequence[str]) -> None:
-        # This update owns the whole transaction. A conflict must roll it
-        # all back, so SQLite can skip a separate statement journal in WAL.
+        # A conflict must roll back the whole transaction, so SQLite can
+        # skip a separate statement journal for each update in WAL.
         update = (
             "UPDATE OR ROLLBACK runs SET idempotency_key=NULL, fingerprint=NULL "
             "WHERE idempotency_key"
         )
         with self._transaction() as db:
-            # Avoid building SQLite's temporary IN index for small groups.
-            slots = self._placeholders(len(keys)) if len(keys) >= 16 else None
-            if slots is None:
-                cursor = db.executemany(update + "=?", zip(keys))
+            # Bound the temporary IN index and reuse the same prepared SQL
+            # for full groups. Small removals are faster with a point update.
+            size = len(keys)
+            if size >= 16:
+                size = min(_MAX_KEYS_PER_UPDATE, self._variable_limit())
+            if size < 16:
+                changed = db.executemany(update + "=?", zip(keys)).rowcount
             else:
-                cursor = db.execute(f"{update} IN ({slots})", keys)
-            if cursor.rowcount != len(keys):
+                changed = 0
+                for start in range(0, len(keys), size):
+                    group = keys[start : start + size]
+                    slots = _placeholders(len(group))
+                    changed += db.execute(f"{update} IN ({slots})", group).rowcount
+            if changed != len(keys):
                 raise JournalError("missing durable submission during key pruning")
 
     def _load(self, *, node_factory: Optional[_NodeFactory] = None) -> list:
@@ -691,9 +700,8 @@ class SQLiteJournal:
         """Fetch selected operations in insertion order without sorting payloads."""
         # Reuse the selected IDs. Repeating the recovery query can recheck a
         # long history of reconciliation evidence just to restore one run.
-        required = self._placeholders(len(records))
-        if required is not None:
-            params = tuple(records)
+        if len(records) <= self._variable_limit():
+            required, params = _placeholders(len(records)), tuple(records)
         else:
             # Keep two queries even for histories over SQLite's bind limit.
             required, params = _RECOVERY_IDS, ()

@@ -931,7 +931,8 @@ def test_key_pruning_respects_the_connection_variable_limit(tmp_path, mode):
                 [Action("echo", echo)], journal=journal
             ) as engine:
                 graph = Workflow((Node("a", "echo"),))
-                keys = [f"cycle'?-传感器-{i}" for i in range(33)]
+                # SQLite must compare the suffix after the embedded NUL too.
+                keys = [f"cycle'?-传感器-\0{i}" for i in range(33)]
                 for key in keys:
                     await engine.submit(graph, idempotency_key=key).wait(1)
                 db = journal._db
@@ -952,6 +953,58 @@ def test_key_pruning_respects_the_connection_variable_limit(tmp_path, mode):
                     assert stored == keys[-keep:]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["auto", "delete"])
+def test_wide_key_pruning_commits_all_groups_or_none(tmp_path, mode):
+    path = tmp_path / "cell.db"
+    keys = [f"cycle-{i}" for i in range(530)]
+    with SQLiteJournal(path, journal_mode=mode) as journal:
+        with journal._transaction() as db:
+            db.executemany(
+                "INSERT INTO runs VALUES (?, ?, 'hash', 'succeeded', 1, 1, 2)",
+                zip(keys, keys),
+            )
+            db.execute(
+                "INSERT INTO nodes(run_id, node_id, action, status, claims) "
+                "SELECT run_id, 'n', 'read', 'succeeded', '{}' FROM runs"
+            )
+
+    async def prune(*, fail):
+        with SQLiteJournal(path, journal_mode=mode) as journal:
+            async with WorkflowEngine([], journal=journal) as engine:
+                db = journal._db
+                if fail:
+                    # An ignored row in the final group must undo earlier groups.
+                    db.execute(
+                        "CREATE TEMP TRIGGER ignore_last BEFORE UPDATE ON runs "
+                        "WHEN OLD.idempotency_key='cycle-528' "
+                        "BEGIN SELECT RAISE(IGNORE); END"
+                    )
+                    with pytest.raises(JournalError, match="during key pruning"):
+                        engine.prune_idempotency_keys(1)
+                    assert all(engine.get_run_by_key(k) is not None for k in keys)
+                    return
+                counts = engine.scheduler_snapshot()["idempotency_keys"]
+                assert counts["retained"] == len(keys)
+                if mode == "delete" and hasattr(db, "setlimit"):
+                    db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32)
+                    expected = 17
+                else:
+                    expected = 3
+                statements = []
+                db.set_trace_callback(statements.append)
+                try:
+                    assert engine.prune_idempotency_keys(1) == 529
+                finally:
+                    db.set_trace_callback(None)
+                assert sum(s.startswith("UPDATE ") for s in statements) == expected
+                assert statements.count("COMMIT") == 1
+
+    asyncio.run(prune(fail=True))
+    asyncio.run(prune(fail=False))
+    with SQLiteJournal(path) as journal:
+        assert [r["idempotency_key"] for r in journal._load()] == keys[-1:]
 
 
 @pytest.mark.parametrize("mode", ["auto", "delete"])
