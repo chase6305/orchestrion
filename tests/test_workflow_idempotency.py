@@ -14,6 +14,7 @@ from orchestrion.workflow import (
     Action,
     ExecutionUncertain,
     FailurePolicy,
+    JournalInUse,
     Node,
     OutputRef,
     Resource,
@@ -561,7 +562,7 @@ def test_pruning_skips_protected_keys_and_stops_before_the_retained_tail(monkeyp
                 # Every remaining queued key is eligible. No per-run checks.
                 assert checked == []
                 assert engine.get_run_by_key("third") is None
-                # A late confirmation only reopens the affected suffix.
+                # A late confirmation makes only this key eligible.
                 engine.confirm_quiescent(blocked.operation_id("late"), evidence="idle")
                 assert engine.prune_idempotency_keys(2) == 1
                 assert checked == []
@@ -578,6 +579,61 @@ def test_pruning_skips_protected_keys_and_stops_before_the_retained_tail(monkeyp
             assert engine.get_run_by_key("first") is None
             assert engine.get_run_by_key("fourth") is not None
             assert engine.get_run_by_key("fifth") is not None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("durable", [False, True])
+def test_out_of_order_confirmations_preserve_key_order_without_rescanning(
+    tmp_path, monkeypatch, durable
+):
+    async def lost(context, inputs):
+        raise ExecutionUncertain("lost reply")
+
+    async def scenario():
+        storage = SQLiteJournal(tmp_path / "cell.db") if durable else nullcontext()
+        with storage as journal:
+            actions = [Action("lost", lost), Action("echo", echo)]
+            async with WorkflowEngine(actions, journal=journal) as engine:
+                handles = {}
+                for key in "zambyx":
+                    action = "lost" if key in "zamb" else "echo"
+                    run = engine.submit(
+                        Workflow((Node("n", action),)), idempotency_key=key
+                    )
+                    handles[key] = run
+                    await run.wait(1)
+                # Skip four protected keys to retire y. Keep x in the queue.
+                assert engine.prune_idempotency_keys(1) == 1
+                assert engine.get_run_by_key("y") is None
+                checked = []
+                eligible = WorkflowRun._key_prunable.fget
+
+                def inspect(handle):
+                    checked.append(handle.idempotency_key)
+                    return eligible(handle)
+
+                monkeypatch.setattr(WorkflowRun, "_key_prunable", property(inspect))
+                for key in "bmz":
+                    operation = handles[key].operation_id("n")
+                    engine.confirm_quiescent(operation, evidence="idle")
+                if durable:
+                    with journal._transaction(), pytest.raises(JournalInUse):
+                        engine.prune_idempotency_keys(1)
+                    assert engine.get_run_by_key("z") is handles["z"]
+                assert engine.prune_idempotency_keys(3) == 1
+                assert engine.get_run_by_key("z") is None
+                # The newly released a is older than both m and b.
+                engine.confirm_quiescent(handles["a"].operation_id("n"), evidence="idle")
+                assert engine.prune_idempotency_keys(2) == 2
+                assert engine.get_run_by_key("a") is None
+                assert engine.get_run_by_key("m") is None
+                assert engine.get_run_by_key("b") is handles["b"]
+                assert engine.get_run_by_key("x") is handles["x"]
+                assert engine.prune_idempotency_keys(0) == 2
+                assert set(checked).isdisjoint("zamb")
+                if durable:
+                    assert journal._load() == []
 
     asyncio.run(scenario())
 
@@ -613,6 +669,39 @@ def test_explicit_pruning_releases_capacity_and_allows_intentional_key_reuse():
             await replacement.wait(1)
             assert len(calls) == 3
             assert len(set(calls)) == 3
+
+    asyncio.run(scenario())
+
+
+def test_failed_driver_start_removes_a_key_skipped_during_its_factory():
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        original = loop.get_task_factory()
+        graph = Workflow((Node("n", "echo"),))
+
+        def factory(loop, coroutine, **kwargs):
+            if coroutine.cr_code.co_name == "_schedule":
+                cancelled = engine.submit(graph, idempotency_key="cancelled")
+                assert cancelled.cancel()
+                # At capacity, admission retires the cancelled follow-up.
+                engine.submit(graph, idempotency_key="pending")
+                assert cancelled.done
+                assert engine.prune_idempotency_keys(0) == 1
+                raise RuntimeError("cannot start driver")
+            return asyncio.Task(coroutine, loop=loop, **kwargs)
+
+        async with WorkflowEngine([Action("echo", echo)], max_active_runs=2) as engine:
+            loop.set_task_factory(factory)
+            try:
+                with pytest.raises(RuntimeError, match="cannot start driver"):
+                    engine.submit(graph, idempotency_key="rejected")
+            finally:
+                loop.set_task_factory(original)
+            assert engine.get_run_by_key("rejected") is None
+            assert engine.get_run_by_key("cancelled") is None
+            assert engine.get_run_by_key("pending").done
+            assert engine.prune_idempotency_keys(0) == 1
+            assert engine.get_run_by_key("pending") is None
 
     asyncio.run(scenario())
 

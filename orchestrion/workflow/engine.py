@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import heapq
 import inspect
 import sys
 import time
@@ -168,7 +169,9 @@ class WorkflowEngine:
         # Count each keyed run once until both completion and final confirmation.
         self._protected_key_count = 0
         self._prune_queue = deque()
-        self._skipped_keys: Dict[str, None] = {}
+        self._skipped_keys: Dict[str, int] = {}
+        self._skip_sequence = 0
+        self._released_keys: List[Tuple[int, str]] = []
         self._used = dict.fromkeys(self._resources, 0)
         self._leases: Dict[str, Tuple[ResourceClaim, ...]] = {}
         self._quarantined: Dict[str, Tuple[_PendingConfirmations, str]] = {}
@@ -557,9 +560,7 @@ class WorkflowEngine:
                 self._stop_run(run, "scheduler_start_failed")
                 self._finish_run(run)
                 if idempotency_key is not None:
-                    self._record_journal("_prune_keys", (idempotency_key,), strict=True)
-                    self._submissions.pop(idempotency_key)
-                    self._prune_queue.remove(idempotency_key)
+                    self._discard_rejected_key(idempotency_key)
             finally:
                 # A task factory can submit other runs before rejecting the
                 # driver they rely on. Their callers still need a result.
@@ -580,6 +581,21 @@ class WorkflowEngine:
     def _prunable_key_count(self) -> int:
         return len(self._submissions) - self._protected_key_count
 
+    def _discard_rejected_key(self, key: str) -> None:
+        self._record_journal("_prune_keys", (key,), strict=True)
+        del self._submissions[key]
+        try:
+            self._prune_queue.remove(key)
+        except ValueError:
+            # A startup callback may have pruned past this run before its
+            # rejection made it eligible. Remove it from the released keys.
+            for index, (_, candidate) in enumerate(self._released_keys):
+                if candidate == key:
+                    self._released_keys.pop(index)
+                    heapq.heapify(self._released_keys)
+                    return
+            raise
+
     def _allow_key_pruning(self, run: WorkflowRun) -> None:
         # Completing the waiter can synchronously confirm the last operation
         # and even reuse this key. Count each handle at most once.
@@ -587,12 +603,12 @@ class WorkflowEngine:
             return
         run._key_released = True
         self._protected_key_count -= 1
-        # Revisit this run and every newer skipped key. The older protected
-        # prefix can stay out of the next search, even for reverse confirmations.
+        # A skipped key predates every queued key. Restore only this one,
+        # ordered by submission even if confirmations arrive out of order.
         key = run.idempotency_key
-        while key in self._skipped_keys:
-            candidate, _ = self._skipped_keys.popitem()
-            self._prune_queue.appendleft(candidate)
+        order = self._skipped_keys.pop(key, None)
+        if order is not None:
+            heapq.heappush(self._released_keys, (order, key))
 
     def prune_idempotency_keys(self, keep_last: int = 1000) -> int:
         """Forget old settled submissions, explicitly allowing those keys to run again.
@@ -608,31 +624,52 @@ class WorkflowEngine:
         count = eligible - keep_last
         if count <= 0:
             return 0
-        # The skipped prefix followed by the queue is the submission order.
-        # Commit before advancing either, then detach the entire batch before
-        # releasing handles. Cleanup callbacks may immediately reuse the keys.
+        # Detach the entire committed batch before releasing handles. Cleanup
+        # callbacks may immediately reuse the keys.
         queue = self._prune_queue
-        if len(queue) == eligible:
+        released = self._released_keys
+        all_queued_eligible = len(queue) + len(released) == eligible
+        if all_queued_eligible and not released:
             # All protected keys are already in the skipped prefix.
             if self._journal is not None:
                 keys = (queue[0],) if count == 1 else tuple(islice(queue, count))
                 self._record_journal("_prune_keys", keys, strict=True)
             retired = [self._submissions.pop(queue.popleft()) for _ in range(count)]
             return len(retired)
+        # Each key leaves the queue exactly once. When a protected key
+        # becomes eligible later, its original position wins over this queue.
+        older = min(count, len(released))
+        queued = count - older
         removed = []
         skipped = []
-        for key in queue:
-            if self._submissions[key][1]._key_prunable:
-                removed.append(key)
-                if len(removed) == count:
-                    break
-            else:
-                skipped.append(key)
-        self._record_journal("_prune_keys", removed, strict=True)
-        for _ in range(len(removed) + len(skipped)):
+        if queued and all_queued_eligible:
+            removed.extend(islice(queue, queued))
+        elif queued:
+            for key in queue:
+                if self._submissions[key][1]._key_prunable:
+                    removed.append(key)
+                    if len(removed) == queued:
+                        break
+                else:
+                    skipped.append(key)
+        # Stage older releases in submission order. A rejected journal write
+        # must leave these candidates available to the next pruning call.
+        selected = []
+        try:
+            for _ in range(older):
+                selected.append(heapq.heappop(released))
+            if selected:
+                removed = [key for _, key in selected] + removed
+            self._record_journal("_prune_keys", removed, strict=True)
+        except BaseException:
+            for item in selected:
+                heapq.heappush(released, item)
+            raise
+        for _ in range(queued + len(skipped)):
             queue.popleft()
         for key in skipped:
-            self._skipped_keys[key] = None
+            self._skipped_keys[key] = self._skip_sequence
+            self._skip_sequence += 1
         retired = [self._submissions.pop(key) for key in removed]
         return len(retired)
 

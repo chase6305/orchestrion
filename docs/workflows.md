@@ -241,10 +241,11 @@ unreconciled runs are preserved. A key becomes eligible only after both run
 completion and the last required confirmation, in either order. The scheduler
 reports the eligible count without scanning completed history. Pruning walks
 submission order until it finds enough eligible keys to remove. It remembers
-protected keys it passed so repeated calls skip them. If all remaining
-keys are eligible, the engine can remove a batch without inspecting each
-handle. When a skipped key becomes eligible, the next search includes it
-and all newer keys in submission order. The engine detaches the entire
+the position of each protected key it passes. When one becomes eligible, a
+priority queue restores its original place ahead of newer entries, even if
+confirmations arrived out of order. Other protected keys stay out of the
+search. If every queued key is eligible, the engine skips individual handle
+checks. The engine detaches the entire
 batch before releasing old handles, so cleanup callbacks can safely reuse
 a removed key. Reusing a pruned key allows the command to execute again.
 

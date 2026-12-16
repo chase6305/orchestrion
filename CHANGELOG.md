@@ -18,8 +18,9 @@
   checkpoints through `journal.get_run(run_id)`.
 - Trim audit events without recounting the retained history on every append.
   Prune submission keys in one transaction in both journal modes.
-  Preserve unresolved operations during pruning. Skip previously checked
-  protected keys and detach all removed keys before releasing their handles.
+  Preserve unresolved operations. Restore confirmed keys in submission
+  order without rescanning protected keys. Detach all removed keys before
+  releasing their handles.
 - Reject reentrant SQLite writes and block submission until recovery finishes.
   Defer cancellation records until the current commit. Preserve keys claimed
   by callbacks during admission and count each completed key once. Settle
