@@ -641,6 +641,16 @@ class WorkflowEngine:
         # becomes eligible later, its original position wins over this queue.
         older = min(count, len(released))
         queued = count - older
+        if all_queued_eligible and self._journal is None:
+            # No write can reject this batch. Retire the older releases and
+            # the queue prefix directly, keeping both sets of handles alive.
+            retired = [
+                self._submissions.pop(heapq.heappop(released)[1])
+                for _ in range(older)
+            ]
+            for _ in range(queued):
+                retired.append(self._submissions.pop(queue.popleft()))
+            return len(retired)
         removed = []
         skipped = []
         if queued and all_queued_eligible:

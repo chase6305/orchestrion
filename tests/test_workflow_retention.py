@@ -23,12 +23,17 @@ from orchestrion.workflow import (
 
 
 @pytest.mark.parametrize("durable", [False, True])
-def test_pruned_handle_cleanup_can_reuse_another_key_in_the_batch(tmp_path, durable):
+@pytest.mark.parametrize("confirm_first", [False, True])
+def test_pruned_handle_cleanup_can_reuse_another_key_in_the_batch(
+    tmp_path, durable, confirm_first
+):
     async def scenario():
         calls, removed, replacements, errors = [], [], [], []
 
         async def record(context, inputs):
             calls.append(context.operation_id)
+            if context.node_id == "lost":
+                return ActionOutcome.unknown("lost reply")
 
         def on_release(_):
             try:
@@ -38,17 +43,26 @@ def test_pruned_handle_cleanup_can_reuse_another_key_in_the_batch(tmp_path, dura
                 errors.append(exc)
 
         graph = Workflow((Node("write", "record"),))
+        lost = Workflow((Node("lost", "record"),))
+        keys = ("a", "skip", "b", "c") if confirm_first else ("a", "b", "c")
         path = tmp_path / "cell.db"
         actions = [Action("record", record)]
         with SQLiteJournal(path) if durable else nullcontext() as journal:
             async with WorkflowEngine(actions, journal=journal) as engine:
-                for key in ("a", "b", "c"):
-                    run = engine.submit(graph, idempotency_key=key)
+                for key in keys:
+                    plan = lost if key == "a" and confirm_first else graph
+                    run = engine.submit(plan, idempotency_key=key)
                     if key == "a":
                         first = weakref.ref(run, on_release)
                     await run.wait(1)
                 # Release worker references before dropping the retained keys.
                 await asyncio.sleep(0)
+                if confirm_first:
+                    # Skip protected "a", then retire it together with "b".
+                    assert engine.prune_idempotency_keys(2) == 1
+                    engine.confirm_quiescent(
+                        first().operation_id("lost"), evidence="idle"
+                    )
                 assert engine.prune_idempotency_keys(1) == 2
                 gc.collect()
                 assert first() is None
@@ -57,14 +71,14 @@ def test_pruned_handle_cleanup_can_reuse_another_key_in_the_batch(tmp_path, dura
                 (replacement,) = replacements
                 assert engine.submit(graph, idempotency_key="b") is replacement
                 assert (await replacement.wait(1)).status is RunStatus.SUCCEEDED
-                assert len(calls) == len(set(calls)) == 4
+                assert len(calls) == len(set(calls)) == len(keys) + 1
         if durable:
             with SQLiteJournal(path) as journal:
                 async with WorkflowEngine(actions, journal=journal) as engine:
                     replay = engine.submit(graph, idempotency_key="b")
                     assert replay.run_id == replacement.run_id
                     assert replay.done
-                    assert len(calls) == 4
+                    assert len(calls) == len(keys) + 1
 
     asyncio.run(scenario())
 
