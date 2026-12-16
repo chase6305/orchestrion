@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 from collections import UserString
+from contextlib import closing
 from unittest.mock import patch
 
 import pytest
@@ -661,6 +662,58 @@ def test_recovery_reuses_selected_ids_without_a_second_evidence_scan(tmp_path):
             assert journal._load() == expected
 
 
+def test_compact_run_index_upgrade_is_atomic_and_keeps_submission_order(tmp_path):
+    path = tmp_path / "cell.db"
+    with SQLiteJournal(path) as journal:
+        with journal._transaction() as db:
+            # An earlier v1 writer indexed the full random run ID.
+            db.execute("DROP INDEX recovery_runs")
+            db.execute(
+                "CREATE INDEX recovery_runs ON runs(run_id) WHERE "
+                "idempotency_key IS NOT NULL OR fingerprint IS NOT NULL "
+                "OR finished_at IS NULL OR status='needs_attention'"
+            )
+            for key, size in (("z", 3), ("a", 1), ("m", 2)):
+                db.execute(
+                    "INSERT INTO runs VALUES(?, ?, 'hash', 'succeeded', 1, ?, 2)",
+                    (key, key, size),
+                )
+                db.executemany(
+                    "INSERT INTO nodes(run_id,node_id,action,status,claims) "
+                    "VALUES (?, ?, 'echo', 'succeeded', '{}')",
+                    ((key, str(i)) for i in range(size)),
+                )
+        version = db.execute("PRAGMA schema_version").fetchone()[0]
+
+    with patch.object(
+        SQLiteJournal, "_create_recovery_indexes", side_effect=sqlite3.OperationalError()
+    ):
+        with pytest.raises(JournalError):
+            SQLiteJournal(path)
+    with closing(sqlite3.connect(path)) as reader:
+        assert reader.execute("PRAGMA schema_version").fetchone()[0] == version
+        info = reader.execute("PRAGMA index_info(recovery_runs)").fetchone()
+        assert info[2] == "run_id"
+
+    async def restart():
+        with SQLiteJournal(path) as journal:
+            db = journal._db
+            info = db.execute("PRAGMA index_info(recovery_runs)").fetchone()
+            assert info[2] == "node_count"
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+            async with WorkflowEngine([], journal=journal) as engine:
+                assert engine.prune_idempotency_keys(1) == 2
+                assert engine.get_run_by_key("m").done
+                assert journal.get_run("z")["idempotency_key"] is None
+                assert journal.get_run("a")["idempotency_key"] is None
+            return db.execute("PRAGMA schema_version").fetchone()[0]
+
+    upgraded = asyncio.run(restart())
+    with SQLiteJournal(path) as journal:
+        assert journal._db.execute("PRAGMA schema_version").fetchone()[0] == upgraded
+        assert [r["run_id"] for r in journal._load()] == ["m"]
+
+
 def test_recovery_batches_retained_runs_in_submission_and_node_order(tmp_path):
     path = tmp_path / "cell.db"
 
@@ -870,9 +923,10 @@ def test_history_limits_beyond_sqlite_row_ids_preserve_reconciliation(tmp_path):
     asyncio.run(scenario())
 
 
-def test_key_pruning_respects_the_connection_variable_limit(tmp_path):
+@pytest.mark.parametrize("mode", ["auto", "delete"])
+def test_key_pruning_respects_the_connection_variable_limit(tmp_path, mode):
     async def scenario():
-        with SQLiteJournal(tmp_path / "cell.db", journal_mode="delete") as journal:
+        with SQLiteJournal(tmp_path / "cell.db", journal_mode=mode) as journal:
             async with WorkflowEngine(
                 [Action("echo", echo)], journal=journal
             ) as engine:
@@ -892,7 +946,7 @@ def test_key_pruning_respects_the_connection_variable_limit(tmp_path):
                     finally:
                         db.set_trace_callback(None)
                     assert statements.count("COMMIT") == 1
-                    updates = [s for s in statements if s.startswith("UPDATE runs")]
+                    updates = [s for s in statements if s.startswith("UPDATE ")]
                     assert len(updates) == (16 if limited else 1)
                     stored = [run["idempotency_key"] for run in journal._load()]
                     assert stored == keys[-keep:]
@@ -900,10 +954,14 @@ def test_key_pruning_respects_the_connection_variable_limit(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("mode", ["auto", "delete"])
 @pytest.mark.parametrize("size", [2, 16])
-def test_partial_key_pruning_keeps_all_keys_in_memory_and_on_disk(tmp_path, size):
+@pytest.mark.parametrize("failure", ["ignored", "conflict"])
+def test_partial_key_pruning_keeps_all_keys_in_memory_and_on_disk(
+    tmp_path, size, mode, failure
+):
     async def scenario():
-        with SQLiteJournal(tmp_path / "cell.db", journal_mode="delete") as journal:
+        with SQLiteJournal(tmp_path / "cell.db", journal_mode=mode) as journal:
             async with WorkflowEngine(
                 [Action("echo", echo)], journal=journal
             ) as engine:
@@ -911,12 +969,22 @@ def test_partial_key_pruning_keeps_all_keys_in_memory_and_on_disk(tmp_path, size
                 keys = "abcdefghijklmnop"[:size]
                 for key in keys:
                     await engine.submit(workflow, idempotency_key=key).wait(2)
-                journal._db.execute(
-                    "CREATE TEMP TRIGGER ignore_prune BEFORE UPDATE ON runs "
-                    "WHEN OLD.idempotency_key='b' BEGIN SELECT RAISE(IGNORE); END"
-                )
-                with pytest.raises(JournalError, match="during key pruning"):
+                if failure == "ignored":
+                    journal._db.execute(
+                        "CREATE TEMP TRIGGER ignore_prune BEFORE UPDATE ON runs "
+                        "WHEN OLD.idempotency_key='b' BEGIN SELECT RAISE(IGNORE); END"
+                    )
+                    error = "during key pruning"
+                else:
+                    # The second cleared key conflicts with the first one.
+                    journal._db.execute(
+                        "CREATE UNIQUE INDEX reject_batch ON runs(status) "
+                        "WHERE idempotency_key IS NULL"
+                    )
+                    error = "journal transaction failed"
+                with pytest.raises(JournalError, match=error):
                     engine.prune_idempotency_keys(0)
+                assert not journal._db.in_transaction
                 assert (
                     engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == size
                 )

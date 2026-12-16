@@ -355,6 +355,8 @@ Close and drain the engine before closing the journal.
 
 The first open of an older version 1 journal builds two partial indexes. Allow
 time for a one-time scan of the runs and nodes tables. The file stays at version 1.
+Files with an earlier run-ID recovery index rebuild that index once in a
+transaction. The smaller index stores each matching run's node count and row ID.
 Later restarts read retained runs and their nodes in at most two queries.
 The journal orders row IDs before fetching run headers and node payloads.
 This preserves submission order for key pruning and node order for results.
@@ -384,9 +386,10 @@ Late checkpoints and reconciliations reuse that run's event count until its
 last outstanding operation is confirmed. A rollback discards cached counts.
 If trimming removes fewer rows than required, the associated write fails.
 
-Engine key pruning commits the entire batch in one transaction. Rollback
-journals can release larger groups with one update when they fit SQLite's
-parameter limit. `journal.prune_completed_runs(keep_last=...)`
+Engine key pruning commits the entire batch in one transaction. Both journal
+modes release larger groups with one update when they fit SQLite's parameter
+limit. If any key fails to clear, the whole batch stays available for replay.
+`journal.prune_completed_runs(keep_last=...)`
 retains the newest eligible runs by submission order. It looks up completed
 unkeyed records directly and checks their operations against the recovery
 index. It preserves unresolved operations, including unknown outcomes without

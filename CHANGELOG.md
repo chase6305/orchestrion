@@ -9,13 +9,15 @@
   The default stays at one. A crash before commit can leave more operations
   `UNKNOWN` and holding resources when larger batches are enabled.
 - Add two partial indexes to v1 journals and restore retained runs in at most
-  two queries. Validate selected records and all claims before updating
+  two queries. Rebuild earlier run-ID recovery indexes once with compact
+  integer keys. Validate selected records and all claims before updating
   interrupted work. Group updates by run and prior state, with one completion
   timestamp per group. Construct recovered events on demand.
 - Release unkeyed results after a successful commit when callers drop their
   handles. Keep outstanding leases until confirmation. Read results and
   checkpoints through `journal.get_run(run_id)`.
 - Trim audit events without recounting the retained history on every append.
+  Prune submission keys in one transaction in both journal modes.
   Preserve unresolved operations during pruning. Skip previously checked
   protected keys and detach all removed keys before releasing their handles.
 - Reject reentrant SQLite writes and block submission until recovery finishes.

@@ -393,8 +393,11 @@ class SQLiteJournal:
 
     @staticmethod
     def _create_recovery_indexes(db) -> None:
+        # Recovery scans this subset for rowids. Its leading column only
+        # needs to be small and stable. Repeated node counts keep adjacent
+        # submissions together instead of scattering them by random run ID.
         db.execute(
-            "CREATE INDEX IF NOT EXISTS recovery_runs ON runs(run_id) "
+            "CREATE INDEX IF NOT EXISTS recovery_runs ON runs(node_count) "
             f"WHERE {_TRACKED_RUN}"
         )
         db.execute(
@@ -410,11 +413,13 @@ class SQLiteJournal:
                 "AND name IN ('recovery_runs', 'recovery_nodes')"
             )
         )
-        # Replace only our earlier definition, which omitted orphaned fingerprints.
-        stale = indexes.get("recovery_runs") == (
-            "CREATE INDEX recovery_runs ON runs(run_id) WHERE "
-            "idempotency_key IS NOT NULL OR finished_at IS NULL "
-            "OR status='needs_attention'"
+        # Replace only the two run-ID indexes produced by earlier v1 writers.
+        # The first also omitted orphaned fingerprints from the predicate.
+        previous = "CREATE INDEX recovery_runs ON runs(run_id) WHERE "
+        stale = indexes.get("recovery_runs") in (
+            previous + "idempotency_key IS NOT NULL OR finished_at IS NULL "
+            "OR status='needs_attention'",
+            previous + _TRACKED_RUN,
         )
         if len(indexes) == 2 and not stale:
             return
@@ -658,16 +663,15 @@ class SQLiteJournal:
         return "?," * (count - 1) + "?" if 0 < count <= limit else None
 
     def _prune_keys(self, keys: Sequence[str]) -> None:
+        # This update owns the whole transaction. A conflict must roll it
+        # all back, so SQLite can skip a separate statement journal in WAL.
         update = (
-            "UPDATE runs SET idempotency_key=NULL, fingerprint=NULL "
+            "UPDATE OR ROLLBACK runs SET idempotency_key=NULL, fingerprint=NULL "
             "WHERE idempotency_key"
         )
         with self._transaction() as db:
-            # The temporary IN index pays off for larger rollback-journal
-            # batches. WAL and small groups were faster with the point update.
-            slots = None
-            if self.journal_mode == "delete" and len(keys) >= 16:
-                slots = self._placeholders(len(keys))
+            # Avoid building SQLite's temporary IN index for small groups.
+            slots = self._placeholders(len(keys)) if len(keys) >= 16 else None
             if slots is None:
                 cursor = db.executemany(update + "=?", zip(keys))
             else:
