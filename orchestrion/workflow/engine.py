@@ -717,16 +717,15 @@ class WorkflowEngine:
         evidence = _name(evidence, "quiescence evidence")
         if self._journal is not None:
             _check_journal_text(evidence, "quiescence evidence")
-        if not isinstance(operation_id, str):
-            raise KeyError(operation_id)
-        operation_id = str.__str__(operation_id)
-        if operation_id not in self._quarantined:
-            raise KeyError(operation_id)
+        if type(operation_id) is not str:
+            if not isinstance(operation_id, str):
+                raise KeyError(operation_id)
+            operation_id = str.__str__(operation_id)
+        owner, node_id = self._quarantined[operation_id]
         if operation_id in self._draining:
             raise RuntimeError(
                 "adapter is still draining; cannot release its resources"
             )
-        owner, node_id = self._quarantined[operation_id]
         run = owner.handle()
         if self._journal is not None:
             # Evicting feedback can reenter here before _complete_node writes
@@ -738,7 +737,7 @@ class WorkflowEngine:
             self._record_journal(
                 "_reconcile", owner.run_id, node_id, evidence, last, strict=True
             )
-        self._quarantined.pop(operation_id)
+        del self._quarantined[operation_id]
         owner.remaining -= 1
         if not owner.remaining and run is not None:
             run._confirmations = None
@@ -867,7 +866,8 @@ class WorkflowEngine:
             else:
                 self._record_settlements(run, settlements)
         if not self._closed:
-            self._wake_waiters(wake_queues)
+            for queue in wake_queues:
+                self._wake_waiter(queue)
         self._wake.set()
 
     def _discard_ready_nodes(self, run: WorkflowRun) -> List[ReadyQueue]:
@@ -924,19 +924,23 @@ class WorkflowEngine:
 
     def _release(self, operation_id: str) -> None:
         claims = self._leases.pop(operation_id)
+        # A waiter can claim several resources. Return all units before
+        # checking any queue head against the new capacities.
         for claim in claims:
             self._used[claim.resource] -= claim.units
-        self._wake_waiters(self._resource_waiters[claim.resource] for claim in claims)
+        for claim in claims:
+            self._wake_waiter(self._resource_waiters[claim.resource])
 
     def _can_start(self, entry: ReadyEntry) -> bool:
         item = entry[2].item
         assert item is not None
-        return all(
-            self._resource_waiters[claim.resource].peek() is entry
-            and self._used[claim.resource] + claim.units
-            <= self._resources[claim.resource].capacity
-            for claim in item.claims
-        )
+        for claim in item.claims:
+            name = claim.resource
+            if self._resource_waiters[name].peek() is not entry:
+                return False
+            if self._used[name] + claim.units > self._resources[name].capacity:
+                return False
+        return True
 
     def _queue_candidate(self, entry: ReadyEntry) -> None:
         ready_node = entry[2]
@@ -944,13 +948,10 @@ class WorkflowEngine:
             self._ready_heap.push(entry)
             ready_node.dispatch_queued = True
 
-    def _wake_waiters(self, queues: Iterable[ReadyQueue]) -> None:
-        if self._driver_error is not None:
-            return
-        for queue in queues:
-            entry = queue.peek()
-            if entry is not None:
-                self._queue_candidate(entry)
+    def _wake_waiter(self, queue: ReadyQueue) -> None:
+        entry = queue.peek()
+        if entry is not None and self._driver_error is None:
+            self._queue_candidate(entry)
 
     def _make_ready(self, run: WorkflowRun, item: CompiledNode) -> None:
         if self._closed:
@@ -1189,9 +1190,8 @@ class WorkflowEngine:
                 self._resource_waiters[claim.resource].pop()
             # Publish once queue and lease accounting are coherent for callbacks.
             run._transition(node_id, NodeStatus.RUNNING, started_at=time.time())
-            self._wake_waiters(
-                self._resource_waiters[claim.resource] for claim in item.claims
-            )
+            for claim in item.claims:
+                self._wake_waiter(self._resource_waiters[claim.resource])
             try:
                 worker = self._spawn(self._execute(run, item, context))
             except Exception as exc:
