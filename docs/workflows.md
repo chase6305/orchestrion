@@ -306,10 +306,11 @@ normal submissions observe all recovered keys and claims. If recovery is
 cancelled, close the journal and open a new engine and journal to retry.
 
 During a synchronous journal write, callbacks that submit work, read the
-journal or start a second write get `JournalInUse`. Schedule those calls
-on the next loop turn. A callback can still call `run.cancel()`. It stops
-queued work immediately and records the cancelled nodes after the current
-write, before `wait()` completes.
+journal or start a second write get `JournalInUse`. The same applies if a
+feedback cleanup callback tries to confirm an `UNKNOWN` operation before its
+outcome commits. Retry on the next loop turn. A callback can still call
+`run.cancel()` to stop queued work immediately. The engine records cancelled
+nodes after the current write, before `wait()` completes.
 
 A journal write failure closes admission, blocks adapter entry
 even for peers whose dispatch intents just committed, and requests cooperative

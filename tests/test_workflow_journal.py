@@ -331,6 +331,64 @@ def test_final_outcome_shares_the_last_settlement_commit(tmp_path, mode):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("event_limit", [1, 2], ids=["unknown", "skipped"])
+def test_feedback_eviction_cannot_confirm_an_uncommitted_unknown(tmp_path, event_limit):
+    async def scenario():
+        attempted = asyncio.Event()
+        errors, calls = [], []
+
+        class ConfirmOnRelease(str):
+            def __del__(self):
+                try:
+                    engine.confirm_quiescent(operation, evidence="too early")
+                except Exception as exc:
+                    errors.append(type(exc))
+                finally:
+                    attempted.set()
+
+        async def report(context, inputs):
+            context.report(ConfirmOnRelease("last update"))
+            raise ExecutionUncertain("lost contact")
+
+        async def record(context, inputs):
+            calls.append(context.node_id)
+
+        claims = (ResourceClaim("arm"),)
+        graph = Workflow(
+            (
+                Node("first", "report"),
+                Node("dependent", "record", after=("first",)),
+                Node("next", "record"),
+            ),
+            failure_policy=FailurePolicy.CONTINUE_INDEPENDENT,
+        )
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [Action("report", report, claims), Action("record", record, claims)],
+                [Resource("arm")],
+                journal=journal,
+                max_events_per_run=event_limit,
+            ) as engine:
+                run = engine.submit(graph, idempotency_key="once")
+                operation = run.operation_id("first")
+                await asyncio.wait_for(attempted.wait(), 1)
+                assert errors == [JournalInUse]
+                assert engine.scheduler_snapshot()["journal_error"] is None
+                assert operation in engine.resource_snapshot()["quarantined"]
+                assert not run.done and not calls
+                assert engine.prune_idempotency_keys(0) == 0
+                engine.confirm_quiescent(operation, evidence="verified idle")
+                assert (await run.wait(1)).status is RunStatus.NEEDS_ATTENTION
+                assert calls == ["next"]
+                first = journal.get_run(run.run_id)["nodes"][0]
+                assert first["status"] == "unknown"
+                assert first["reconciliation_evidence"] == "verified idle"
+                assert not first["lease_active"]
+                assert engine.prune_idempotency_keys(0) == 1
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("successor", [False, True])
 def test_feedback_eviction_cannot_publish_an_inconsistent_run(tmp_path, successor):
     path = tmp_path / "cell.db"

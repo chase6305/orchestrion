@@ -35,6 +35,7 @@ from .diagnostics import scheduler_snapshot
 from .dispatch import DispatchBarrier
 from .journal import (
     JournalError,
+    JournalInUse,
     SQLiteJournal,
     _check_journal_text,
     _journal_diagnostic,
@@ -727,10 +728,16 @@ class WorkflowEngine:
             )
         owner, node_id = self._quarantined[operation_id]
         run = owner.handle()
-        last = owner.remaining == 1 and (run is None or not run._unfinished)
-        self._record_journal(
-            "_reconcile", owner.run_id, node_id, evidence, last, strict=True
-        )
+        if self._journal is not None:
+            # Evicting feedback can reenter here before _complete_node writes
+            # UNKNOWN and any skipped successors. The context stays attached
+            # through that commit, even if every node is already terminal.
+            if run is not None and node_id in run._contexts:
+                raise JournalInUse("operation outcome is still being recorded")
+            last = owner.remaining == 1 and (run is None or not run._unfinished)
+            self._record_journal(
+                "_reconcile", owner.run_id, node_id, evidence, last, strict=True
+            )
         self._quarantined.pop(operation_id)
         owner.remaining -= 1
         if not owner.remaining and run is not None:
