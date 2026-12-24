@@ -81,12 +81,12 @@ def explain_node(run: "WorkflowRun", node_id: str) -> Dict[str, Any]:
                 _, _, ready_node = head
                 head_run, head_node = ready_node.run, ready_node.item
                 assert head_run is not None and head_node is not None
-                if head_run is not run or head_node.node.node_id != node_id:
+                if head_run is not run or head_node.node_id != node_id:
                     blockers.append(
                         {
                             "kind": "resource_queue",
                             "resource": claim.resource,
-                            "ahead": head_run.operation_id(head_node.node.node_id),
+                            "ahead": head_run.operation_id(head_node.node_id),
                         }
                     )
         if not blockers:
@@ -129,12 +129,11 @@ def scheduler_snapshot(engine: "WorkflowEngine") -> Dict[str, Any]:
             _, _, ready_node = head
             head_run, head_node = ready_node.run, ready_node.item
             assert head_run is not None and head_node is not None
-            resource["next_operation"] = head_run.operation_id(head_node.node.node_id)
+            resource["next_operation"] = head_run.operation_id(head_node.node_id)
     counts = dict.fromkeys((status.value for status in NodeStatus), 0)
     for run in engine._runs.values():
         for result in run._results.values():
             counts[result.status.value] += 1
-    uncertain = {run.run_id for run, _ in engine._quarantined.values()}
     snapshot.update(
         {
             "closed": engine._closed,
@@ -160,10 +159,7 @@ def scheduler_snapshot(engine: "WorkflowEngine") -> Dict[str, Any]:
             "idempotency_keys": {
                 "retained": len(engine._submissions),
                 "limit": engine._max_idempotency_keys,
-                "prunable": sum(
-                    run.done and run.run_id not in uncertain
-                    for _, run in engine._submissions.values()
-                ),
+                "prunable": engine._prunable_key_count,
             },
         }
     )

@@ -3,18 +3,140 @@
 import asyncio
 import gc
 import weakref
+from contextlib import nullcontext
 
 import pytest
 
 from orchestrion.workflow import (
     Action,
+    ActionOutcome,
+    FailurePolicy,
+    JournalError,
     Node,
     Resource,
     ResourceClaim,
     RunStatus,
+    SQLiteJournal,
     Workflow,
     WorkflowEngine,
 )
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("confirm_first", [False, True])
+def test_pruned_handle_cleanup_can_reuse_another_key_in_the_batch(
+    tmp_path, durable, confirm_first
+):
+    async def scenario():
+        calls, removed, replacements, errors = [], [], [], []
+
+        async def record(context, inputs):
+            calls.append(context.operation_id)
+            if context.node_id == "lost":
+                return ActionOutcome.unknown("lost reply")
+
+        def on_release(_):
+            try:
+                removed.append(engine.prune_idempotency_keys(0))
+                replacements.append(engine.submit(graph, idempotency_key="b"))
+            except Exception as exc:
+                errors.append(exc)
+
+        graph = Workflow((Node("write", "record"),))
+        lost = Workflow((Node("lost", "record"),))
+        keys = ("a", "skip", "b", "c") if confirm_first else ("a", "b", "c")
+        path = tmp_path / "cell.db"
+        actions = [Action("record", record)]
+        with SQLiteJournal(path) if durable else nullcontext() as journal:
+            async with WorkflowEngine(actions, journal=journal) as engine:
+                for key in keys:
+                    plan = lost if key == "a" and confirm_first else graph
+                    run = engine.submit(plan, idempotency_key=key)
+                    if key == "a":
+                        first = weakref.ref(run, on_release)
+                    await run.wait(1)
+                # Release worker references before dropping the retained keys.
+                await asyncio.sleep(0)
+                if confirm_first:
+                    # Skip protected "a", then retire it together with "b".
+                    assert engine.prune_idempotency_keys(2) == 1
+                    engine.confirm_quiescent(
+                        first().operation_id("lost"), evidence="idle"
+                    )
+                assert engine.prune_idempotency_keys(1) == 2
+                gc.collect()
+                assert first() is None
+                assert not errors
+                assert removed == [1]
+                (replacement,) = replacements
+                assert engine.submit(graph, idempotency_key="b") is replacement
+                assert (await replacement.wait(1)).status is RunStatus.SUCCEEDED
+                assert len(calls) == len(set(calls)) == len(keys) + 1
+        if durable:
+            with SQLiteJournal(path) as journal:
+                async with WorkflowEngine(actions, journal=journal) as engine:
+                    replay = engine.submit(graph, idempotency_key="b")
+                    assert replay.run_id == replacement.run_id
+                    assert replay.done
+                    assert len(calls) == len(keys) + 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["durable", "keyed", "memory", "write_failed"])
+def test_pending_confirmations_keep_leases_after_a_durable_handle_is_dropped(
+    tmp_path, mode
+):
+    async def lost(context, inputs):
+        context.checkpoint({"ticket": context.operation_id})
+        return ActionOutcome.unknown("lost contact")
+
+    async def scenario():
+        storage = nullcontext() if mode == "memory" else SQLiteJournal(tmp_path / "db")
+        with storage as journal:
+            async with WorkflowEngine(
+                [Action("lost", lost, (ResourceClaim("arm"),))],
+                [Resource("arm", 2)],
+                journal=journal,
+            ) as engine:
+                if mode == "write_failed":
+                    journal._db.execute(
+                        "CREATE TEMP TRIGGER reject_result BEFORE INSERT ON events "
+                        "WHEN NEW.kind='settled' BEGIN SELECT RAISE(ABORT, 'lost'); END"
+                    )
+                graph = Workflow(
+                    (Node("a", "lost"), Node("b", "lost")),
+                    failure_policy=FailurePolicy.CONTINUE_INDEPENDENT,
+                )
+                key = "keep" if mode == "keyed" else None
+                run = engine.submit(graph, idempotency_key=key)
+                assert (await run.wait(2)).status is RunStatus.NEEDS_ATTENTION
+                if mode != "write_failed":
+                    engine.confirm_quiescent(run.operation_id("b"), evidence="idle")
+                    assert run.events()[-1].kind == "reconciled"
+                rid, operation = run.run_id, run.operation_id("a")
+                reference = weakref.ref(run)
+                del run
+                await asyncio.sleep(0)
+                gc.collect()
+                assert (reference() is None) == (mode == "durable")
+                assert engine.resource_snapshot()["resources"]["arm"]["used"] == 1
+                if mode == "write_failed":
+                    with pytest.raises(JournalError):
+                        engine.confirm_quiescent(operation, evidence="idle")
+                    assert operation in engine.resource_snapshot()["quarantined"]
+                    return
+                if journal is not None:
+                    node = journal.get_run(rid)["nodes"][0]
+                    assert node["checkpoint"] == {"ticket": operation}
+                    assert journal.prune_completed_runs(0) == 0
+                engine.confirm_quiescent(operation, evidence="idle")
+                assert not engine.resource_snapshot()["quarantined"]
+                if journal is not None:
+                    assert journal.events(rid)[-1]["node_id"] == "a"
+                    assert not journal._event_counts
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("fails", [False, True])

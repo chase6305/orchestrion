@@ -13,6 +13,7 @@ import pytest
 from orchestrion.workflow import (
     Action,
     ExecutionUncertain,
+    FailurePolicy,
     JournalError,
     JournalInUse,
     Node,
@@ -205,6 +206,294 @@ def test_intent_is_committed_before_device_io_and_completion_before_wait_returns
                 assert not record["nodes"][0]["lease_active"]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "marker", ["BEGIN IMMEDIATE", "dispatch_intent", "settled", "COMMIT"]
+)
+def test_reentrant_calls_cannot_roll_back_another_journal_write(tmp_path, marker):
+    async def scenario():
+        blocked, entered = [], []
+
+        async def inspect(context, inputs):
+            node = journal.get_run(context.run_id)["nodes"][0]
+            entered.append((node["status"], node["lease_active"]))
+
+        def reenter(statement):
+            if marker not in statement:
+                return
+            journal._db.set_trace_callback(None)
+            # SQLite swallows exceptions in trace callbacks. Check the results
+            # after the outer operation has completed.
+            for call in (
+                lambda: journal.prune_completed_runs(0),
+                lambda: engine.submit(graph, idempotency_key="next"),
+                lambda: engine.prune_idempotency_keys(0),
+                lambda: journal.get_run(previous.run_id),
+                lambda: journal.events(previous.run_id),
+            ):
+                try:
+                    call()
+                except JournalInUse:
+                    blocked.append(True)
+                else:
+                    blocked.append(False)
+
+        graph = Workflow((Node("read", "inspect"),))
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [Action("inspect", inspect)], journal=journal
+            ) as engine:
+                previous = engine.submit(graph, idempotency_key="previous")
+                await previous.wait(1)
+                journal._db.set_trace_callback(reenter)
+                try:
+                    run = engine.submit(graph, idempotency_key="next")
+                    assert (await run.wait(1)).status is RunStatus.SUCCEEDED
+                finally:
+                    journal._db.set_trace_callback(None)
+                assert blocked == [True] * 5
+                assert entered == [("running", True)] * 2
+                assert engine.scheduler_snapshot()["journal_error"] is None
+                assert engine.get_run_by_key("previous") is previous
+                assert engine.get_run_by_key("next") is run
+                assert journal.get_run(run.run_id)["nodes"][0]["status"] == "succeeded"
+                assert engine.prune_idempotency_keys(0) == 2
+                assert journal.prune_completed_runs(0) == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("marker", ["dispatch_intent", "checkpoint", "settled"])
+def test_cancel_during_a_write_stops_successors_and_commits_before_wait(
+    tmp_path, marker
+):
+    async def scenario():
+        calls, cancellations = [], []
+
+        async def record(context, inputs):
+            calls.append(context.node_id)
+            context.checkpoint({"ticket": 1})
+
+        def cancel(statement):
+            if marker in statement:
+                journal._db.set_trace_callback(None)
+                cancellations.append(run.cancel())
+
+        graph = Workflow(
+            (Node("move", "record"), Node("next", "record", after=("move",)))
+        )
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [Action("record", record)], journal=journal
+            ) as engine:
+                run = engine.submit(graph)
+                journal._db.set_trace_callback(cancel)
+                try:
+                    result = await run.wait(1)
+                finally:
+                    journal._db.set_trace_callback(None)
+                assert cancellations == [True]
+                assert calls == ([] if marker == "dispatch_intent" else ["move"])
+                assert result.status is RunStatus.CANCELLED
+                stored = journal.get_run(run.run_id)
+                assert stored["status"] == "cancelled"
+                assert [node["status"] for node in stored["nodes"]] == [
+                    "succeeded" if marker == "settled" else "cancelled",
+                    "cancelled",
+                ]
+                assert engine.scheduler_snapshot()["journal_error"] is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["auto", "delete"])
+def test_final_outcome_shares_the_last_settlement_commit(tmp_path, mode):
+    async def scenario():
+        with SQLiteJournal(tmp_path / "cell.db", journal_mode=mode) as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                log = []
+                journal._db.set_trace_callback(log.append)
+                try:
+                    run = engine.submit(Workflow((Node("read", "echo"),)))
+                    assert (await run.wait(2)).status is RunStatus.SUCCEEDED
+                finally:
+                    journal._db.set_trace_callback(None)
+                # Admission and dispatch stay separate. A reader sees the last
+                # confirmed result and its run outcome together in commit three.
+                assert log.count("COMMIT") == 3
+                assert [event["kind"] for event in journal.events(run.run_id)] == [
+                    "admitted", "dispatch_intent", "settled", "finished"
+                ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("event_limit", [1, 2], ids=["unknown", "skipped"])
+def test_feedback_eviction_cannot_confirm_an_uncommitted_unknown(tmp_path, event_limit):
+    async def scenario():
+        attempted = asyncio.Event()
+        errors, calls = [], []
+
+        class ConfirmOnRelease(str):
+            def __del__(self):
+                try:
+                    engine.confirm_quiescent(operation, evidence="too early")
+                except Exception as exc:
+                    errors.append(type(exc))
+                finally:
+                    attempted.set()
+
+        async def report(context, inputs):
+            context.report(ConfirmOnRelease("last update"))
+            raise ExecutionUncertain("lost contact")
+
+        async def record(context, inputs):
+            calls.append(context.node_id)
+
+        claims = (ResourceClaim("arm"),)
+        graph = Workflow(
+            (
+                Node("first", "report"),
+                Node("dependent", "record", after=("first",)),
+                Node("next", "record"),
+            ),
+            failure_policy=FailurePolicy.CONTINUE_INDEPENDENT,
+        )
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [Action("report", report, claims), Action("record", record, claims)],
+                [Resource("arm")],
+                journal=journal,
+                max_events_per_run=event_limit,
+            ) as engine:
+                run = engine.submit(graph, idempotency_key="once")
+                operation = run.operation_id("first")
+                await asyncio.wait_for(attempted.wait(), 1)
+                assert errors == [JournalInUse]
+                assert engine.scheduler_snapshot()["journal_error"] is None
+                assert operation in engine.resource_snapshot()["quarantined"]
+                assert not run.done and not calls
+                assert engine.prune_idempotency_keys(0) == 0
+                engine.confirm_quiescent(operation, evidence="verified idle")
+                assert (await run.wait(1)).status is RunStatus.NEEDS_ATTENTION
+                assert calls == ["next"]
+                first = journal.get_run(run.run_id)["nodes"][0]
+                assert first["status"] == "unknown"
+                assert first["reconciliation_evidence"] == "verified idle"
+                assert not first["lease_active"]
+                assert engine.prune_idempotency_keys(0) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("successor", [False, True])
+def test_feedback_eviction_cannot_publish_an_inconsistent_run(tmp_path, successor):
+    path = tmp_path / "cell.db"
+    expected = RunStatus.CANCELLED if successor else RunStatus.SUCCEEDED
+
+    async def first():
+        cancellations, observations = [], []
+
+        class CancelOnRelease(str):
+            def __del__(self):
+                run = engine.get_run_by_key("once")
+                cancellations.append(run.cancel())
+                # Capacity checks may retire completed runs synchronously.
+                try:
+                    engine.submit(Workflow((Node("other", "echo"),)))
+                except RuntimeError as exc:
+                    observations.append((str(exc), run.done))
+
+        async def report(context, inputs):
+            context.report(CancelOnRelease("final update"))
+
+        nodes = [Node("first", "report")]
+        if successor:
+            nodes.append(Node("next", "echo", after=("first",)))
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo), Action("report", report)],
+                journal=journal,
+                max_active_runs=1,
+                # Evict on the last completion or while making its successor ready.
+                max_events_per_run=len(nodes),
+            ) as engine:
+                run = engine.submit(Workflow(tuple(nodes)), idempotency_key="once")
+                assert (await run.wait(2)).status is expected
+                assert cancellations == [successor]
+                assert len(observations) == 1
+                assert "max_active_runs" in observations[0][0]
+                assert not observations[0][1]
+                assert engine.scheduler_snapshot()["scheduler_error"] is None
+                kinds = [e["kind"] for e in journal.events(run.run_id)]
+                assert kinds == [
+                    "admitted",
+                    "dispatch_intent",
+                    *(["settled"] * len(nodes)),
+                    "finished",
+                ]
+
+    async def restart():
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([], journal=journal) as engine:
+                result = await engine.get_run_by_key("once").wait(1)
+                assert result.status is expected
+                assert result.nodes["first"].status is NodeStatus.SUCCEEDED
+                if successor:
+                    assert result.nodes["next"].status is NodeStatus.CANCELLED
+
+    asyncio.run(first())
+    asyncio.run(restart())
+
+
+@pytest.mark.parametrize("failure", ["ABORT", "ROLLBACK"])
+def test_finish_failure_preserves_the_last_committed_device_state(tmp_path, failure):
+    path = tmp_path / "cell.db"
+    rolled_back = failure == "ROLLBACK"
+
+    async def first():
+        with SQLiteJournal(path, max_events_per_run=1) as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                journal._db.execute(
+                    "CREATE TEMP TRIGGER fail_finish BEFORE INSERT ON events "
+                    "WHEN NEW.kind='finished' BEGIN "
+                    f"SELECT RAISE({failure}, 'finish event failed'); END"
+                )
+                run = engine.submit(
+                    Workflow((Node("read", "echo", {"value": 42}),)),
+                    idempotency_key="read-once",
+                )
+                await run.wait(2)
+                error = engine.scheduler_snapshot()["journal_error"]
+                assert "finish event failed" in error
+                record = journal.get_run(run.run_id)
+                assert record["finished_at"] is None
+                node = record["nodes"][0]
+                assert node["status"] == ("running" if rolled_back else "succeeded")
+                assert node["lease_active"] == rolled_back
+                assert [e["kind"] for e in journal.events(run.run_id)] == [
+                    "dispatch_intent" if rolled_back else "settled"
+                ]
+
+    async def restart():
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([], journal=journal) as engine:
+                result = await engine.get_run_by_key("read-once").wait(1)
+                if rolled_back:
+                    assert result.status is RunStatus.NEEDS_ATTENTION
+                    assert result.nodes["read"].status is NodeStatus.UNKNOWN
+                else:
+                    assert result.status is RunStatus.SUCCEEDED
+                    assert result.nodes["read"].output == {"value": 42}
+                assert bool(engine.resource_snapshot()["quarantined"]) == rolled_back
+
+    asyncio.run(first())
+    asyncio.run(restart())
 
 
 @pytest.mark.parametrize("stage", ["_admit", "_start", "_settle", "_finish"])
@@ -434,31 +723,84 @@ def test_recovery_refuses_missing_or_insufficient_resource_configuration(tmp_pat
     asyncio.run(scenario())
 
 
-def test_unknown_unkeyed_operation_is_restored_and_cannot_be_pruned(tmp_path):
+@pytest.mark.parametrize("table", ["nodes", "runs"])
+def test_recovery_rolls_back_if_a_required_update_is_ignored(tmp_path, table):
     path = tmp_path / "cell.db"
+    crash_device_process(path)
+
+    async def restart():
+        with SQLiteJournal(path) as journal:
+            before = journal._load()
+            condition = "WHEN OLD.node_id='after'" if table == "nodes" else ""
+            journal._db.execute(
+                f"CREATE TEMP TRIGGER ignore_update BEFORE UPDATE ON {table} "
+                f"{condition} BEGIN SELECT RAISE(IGNORE); END"
+            )
+            engine = WorkflowEngine([], [Resource("arm")], journal=journal)
+            with pytest.raises(JournalError, match="during recovery"):
+                await engine.__aenter__()
+            assert engine.resource_snapshot()["recovery_pending"]
+            assert not engine._leases
+            assert journal._load() == before
+
+        with SQLiteJournal(path) as journal:
+            async with WorkflowEngine([], [Resource("arm")], journal=journal) as engine:
+                run = engine.get_run_by_key("interrupted-cycle")
+                result = await run.wait(1)
+                assert result.nodes["move"].status is NodeStatus.UNKNOWN
+                assert result.nodes["after"].status is NodeStatus.CANCELLED
+                assert engine.resource_snapshot()["resources"]["arm"]["used"] == 1
+
+    asyncio.run(restart())
+
+
+@pytest.mark.parametrize("claims", [(), (ResourceClaim("arm"),)])
+def test_unknown_unkeyed_operation_is_restored_and_cannot_be_pruned(tmp_path, claims):
+    path = tmp_path / "cell.db"
+    resources = [Resource("arm", 2)]
 
     async def first():
         async def lost(context, inputs):
+            context.checkpoint({"ticket": context.operation_id})
             raise ExecutionUncertain("disconnected")
 
         with SQLiteJournal(path) as journal:
             async with WorkflowEngine(
-                [Action("lost", lost, (ResourceClaim("arm"),))],
-                [Resource("arm")],
+                [Action("lost", lost, claims)],
+                resources,
                 journal=journal,
             ) as engine:
-                run = engine.submit(Workflow((Node("lost", "lost"),)))
+                run = engine.submit(
+                    Workflow(
+                        (Node("lost", "lost"), Node("other/2", "lost")),
+                        failure_policy=FailurePolicy.CONTINUE_INDEPENDENT,
+                    )
+                )
                 await run.wait(1)
                 assert journal.prune_completed_runs(0) == 0
-                return run.run_id
+                return run.run_id, run.operation_id("lost"), run.operation_id("other/2")
 
-    run_id = asyncio.run(first())
+    run_id, first_id, second_id = asyncio.run(first())
 
     async def restart():
-        with SQLiteJournal(path) as journal:
-            async with WorkflowEngine([], [Resource("arm")], journal=journal) as engine:
-                assert engine.resource_snapshot()["quarantined"][run_id + "/lost"]
-                engine.confirm_quiescent(run_id + "/lost", evidence="manual inspection")
+        with SQLiteJournal(path, max_events_per_run=2) as journal:
+            async with WorkflowEngine([], resources, journal=journal) as engine:
+                assert set(engine.resource_snapshot()["quarantined"]) == {
+                    first_id, second_id
+                }
+                engine.confirm_quiescent(first_id, evidence="manual inspection")
+                assert [event["kind"] for event in journal.events(run_id)] == [
+                    "finished",
+                    "reconciled",
+                ]
+                assert journal.prune_completed_runs(0) == 0
+                nodes = journal.get_run(run_id)["nodes"]
+                assert nodes[0]["reconciliation_evidence"] == "manual inspection"
+                assert nodes[1]["checkpoint"] == {"ticket": second_id}
+                assert nodes[1]["lease_active"]
+                engine.confirm_quiescent(second_id, evidence="verified second ticket")
+                assert not engine.resource_snapshot()["quarantined"]
+                assert not journal._event_counts
                 assert journal.prune_completed_runs(0) == 1
 
     asyncio.run(restart())
@@ -588,6 +930,29 @@ def test_slow_commit_cannot_dispatch_an_expired_device_command(tmp_path, budget_
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("insert", ["runs", "nodes WHEN NEW.node_id='b'", "events"])
+def test_ignored_journal_inserts_abort_admission(tmp_path, insert):
+    async def scenario():
+        with SQLiteJournal(tmp_path / "cell.db") as journal:
+            async with WorkflowEngine(
+                [Action("echo", echo)], journal=journal
+            ) as engine:
+                journal._db.execute(
+                    f"CREATE TEMP TRIGGER ignore_insert BEFORE INSERT ON {insert} "
+                    "BEGIN SELECT RAISE(IGNORE); END"
+                )
+                with pytest.raises(JournalError, match="missing durable"):
+                    engine.submit(
+                        Workflow((Node("a", "echo"), Node("b", "echo"))),
+                        idempotency_key="once",
+                    )
+                assert engine.get_run_by_key("once") is None
+                assert journal._load() == []
+                assert not journal._event_counts
+
+    asyncio.run(scenario())
+
+
 def test_checkpoint_and_result_survive_hard_exit_after_durable_metadata(tmp_path):
     path = tmp_path / "cell.db"
     script = _CRASH_SCRIPT.replace(
@@ -677,6 +1042,75 @@ def test_uninitialized_durable_snapshot_does_not_claim_resources_are_free(tmp_pa
         asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("eager", [False, True])
+def test_recovery_rejects_reentrant_admission_until_leases_are_restored(
+    tmp_path, eager
+):
+    if eager and not hasattr(asyncio, "eager_task_factory"):
+        pytest.skip("requires eager task support")
+    path = tmp_path / "cell.db"
+    interrupted = crash_device_process(path)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        original = loop.get_task_factory()
+        calls, errors = [], []
+        graph = Workflow((Node("next", "move"),))
+
+        async def move(context, inputs):
+            calls.append(context.operation_id)
+
+        def submit_during_read(statement):
+            journal._db.set_trace_callback(None)
+            try:
+                engine.submit(graph, idempotency_key="follow-up")
+            except RuntimeError as error:
+                errors.append(str(error))
+
+        with SQLiteJournal(path) as journal:
+            engine = WorkflowEngine(
+                [Action("move", move, (ResourceClaim("arm"),))],
+                [Resource("arm")],
+                journal=journal,
+            )
+            journal._db.set_trace_callback(submit_during_read)
+            if eager:
+                loop.set_task_factory(asyncio.eager_task_factory)
+            try:
+                async with engine:
+                    assert errors == ["journal recovery is in progress"]
+                    assert engine.get_run_by_key("follow-up") is None
+                    run = engine.submit(graph, idempotency_key="follow-up")
+                    await asyncio.sleep(0)
+                    assert run.snapshot().nodes["next"].status is NodeStatus.READY
+                    assert engine.resource_snapshot()["resources"]["arm"]["used"] == 1
+                    assert not calls
+                    engine.confirm_quiescent(interrupted["operation"], evidence="idle")
+                    assert (await run.wait(1)).status is RunStatus.SUCCEEDED
+                    assert calls == [run.operation_id("next")]
+            finally:
+                loop.set_task_factory(original)
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_recovery_closes_admission_and_releases_the_journal(tmp_path):
+    path = tmp_path / "cell.db"
+
+    async def scenario():
+        with SQLiteJournal(path) as journal:
+            engine = WorkflowEngine([Action("echo", echo)], journal=journal)
+            with patch.object(journal, "_load", side_effect=asyncio.CancelledError):
+                with pytest.raises(asyncio.CancelledError):
+                    await engine.__aenter__()
+            with pytest.raises(RuntimeError, match="closed"):
+                engine.submit(Workflow((Node("n", "echo"),)))
+        with SQLiteJournal(path) as journal:
+            assert journal._load() == []
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("failure_at", ["driver", "ready_queue"])
 def test_scheduler_start_failure_releases_idempotency_key_on_disk_and_in_memory(
     tmp_path,
@@ -714,14 +1148,17 @@ def test_scheduler_start_failure_releases_idempotency_key_on_disk_and_in_memory(
                     finally:
                         loop.set_task_factory(original_factory)
                 assert engine.get_run_by_key("key") is None
+                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 0
                 assert not journal._load()
                 good = engine.submit(workflow, idempotency_key="key")
                 assert (await good.wait(1)).status == RunStatus.SUCCEEDED
+                assert engine.scheduler_snapshot()["idempotency_keys"]["prunable"] == 1
 
     asyncio.run(scenario())
 
 
-def test_missing_dispatch_record_closes_admission_before_device_io(tmp_path):
+@pytest.mark.parametrize("failure", ["missing durable", "ended before commit"])
+def test_lost_dispatch_intent_closes_admission_before_device_io(tmp_path, failure):
     async def scenario():
         calls = []
 
@@ -733,15 +1170,26 @@ def test_missing_dispatch_record_closes_admission_before_device_io(tmp_path):
                 [Action("record", record)], journal=journal
             ) as engine:
                 run = engine.submit(Workflow((Node("n", "record"),)))
-                # Simulate storage damage between admission and worker startup.
-                with journal._db:
+                if failure == "missing durable":
                     journal._db.execute(
                         "DELETE FROM nodes WHERE run_id=?", (run.run_id,)
                     )
-                result = await run.wait(1)
+                else:
+                    # Simulate an instrumentation hook ending the transaction
+                    # after updating the operation but before its audit event.
+                    def interrupt(statement):
+                        if "dispatch_intent" in statement:
+                            journal._db.set_trace_callback(None)
+                            journal._db.rollback()
+
+                    journal._db.set_trace_callback(interrupt)
+                try:
+                    result = await run.wait(1)
+                finally:
+                    journal._db.set_trace_callback(None)
                 assert result.status == RunStatus.FAILED
                 assert calls == []
-                assert "missing durable" in engine.scheduler_snapshot()["journal_error"]
+                assert failure in engine.scheduler_snapshot()["journal_error"]
 
     asyncio.run(scenario())
 
@@ -931,7 +1379,12 @@ def test_recovery_checks_aggregate_leases_before_reducing_capacity(tmp_path):
     asyncio.run(valid_startup())
 
 
-def test_hard_exit_during_schema_creation_can_initialize_cleanly_on_restart(tmp_path):
+@pytest.mark.parametrize(
+    "stage", ["CREATE TABLE nodes", "CREATE INDEX IF NOT EXISTS recovery_nodes"]
+)
+def test_hard_exit_during_schema_creation_can_initialize_cleanly_on_restart(
+    tmp_path, stage
+):
     path = tmp_path / "cell.db"
     result = subprocess.run(
         [
@@ -943,7 +1396,7 @@ from orchestrion.workflow import SQLiteJournal
 original = sqlite3.connect
 class Interrupted(sqlite3.Connection):
     def execute(self, statement, *args, **kwargs):
-        if statement.startswith("CREATE TABLE nodes"):
+        if statement.startswith(sys.argv[2]):
             os._exit(73)
         return super().execute(statement, *args, **kwargs)
 def connect(*args, **kwargs):
@@ -952,12 +1405,17 @@ sqlite3.connect = connect
 SQLiteJournal(sys.argv[1])
 """,
             str(path),
+            stage,
         ],
         capture_output=True,
         text=True,
         timeout=10,
     )
     assert result.returncode == 73, result.stderr
+    with sqlite3.connect(path) as reader:
+        assert reader.execute("SELECT name FROM sqlite_master").fetchall() == []
+        assert reader.execute("PRAGMA user_version").fetchone()[0] == 0
+    reader.close()
     with SQLiteJournal(path) as journal:
         assert journal.get_run("missing") is None
         assert journal._load() == []
@@ -1180,11 +1638,45 @@ def test_fault_mid_graph_stop_rolls_back_entire_durable_transition(tmp_path, sto
     [
         ("UPDATE nodes SET status='running', lease_active=0", "missing its lease"),
         ("UPDATE nodes SET lease_active=0", "no reconciliation evidence"),
+        ("UPDATE nodes SET lease_active=2", "invalid lease flag"),
+        ("UPDATE nodes SET claims='[]'", "invalid resource claims"),
+        ("UPDATE nodes SET output='[NaN]'", "nonfinite JSON number"),
+        ("UPDATE nodes SET checkpoint='{\"ticket\":1e999}'", "nonfinite JSON number"),
+        (
+            "UPDATE nodes SET claims='{\"arm\":2,\"\\u0061rm\":1}'",
+            "duplicate JSON object key",
+        ),
+        (
+            "UPDATE nodes SET checkpoint='{\"data\":[{\"op\":1,\"op\":2}]}'",
+            "duplicate JSON object key",
+        ),
+        (
+            "UPDATE nodes SET lease_active=0, reconciled_at='?', "
+            "reconciliation_evidence='idle'",
+            "no reconciliation evidence",
+        ),
+        (
+            "UPDATE nodes SET lease_active=0, reconciled_at=1e999, "
+            "reconciliation_evidence='idle'",
+            "no reconciliation evidence",
+        ),
+        (
+            "UPDATE nodes SET lease_active=0, reconciled_at=1, "
+            "reconciliation_evidence=char(9,8194,13)",
+            "no reconciliation evidence",
+        ),
+        ("DELETE FROM nodes", "missing operation records"),
+        ("DELETE FROM runs", "operation is missing its run"),
+        (
+            "UPDATE nodes SET status='succeeded', lease_active=0",
+            "outcome disagrees",
+        ),
         (
             "UPDATE nodes SET reconciled_at=1, reconciliation_evidence='idle'",
             "inconsistent operation",
         ),
         ("UPDATE runs SET status='succeeded'", "outcome disagrees"),
+        ("UPDATE runs SET status='invalid'", "invalid durable run status"),
     ],
 )
 @pytest.mark.parametrize("key", [None, "key"])
@@ -1213,11 +1705,14 @@ def test_inconsistent_recovery_records_are_rejected_before_database_changes(
 
     asyncio.run(first())
     with sqlite3.connect(path) as db:
+        # Allow simulating an orphaned operation on foreign-key-enabled builds.
+        db.execute("PRAGMA foreign_keys=OFF")
         db.execute(corruption)
         if "status='running'" in corruption:
             db.execute("UPDATE runs SET status='running', finished_at=NULL")
+    db.close()
     with SQLiteJournal(path) as journal:
-        before = journal._load()
+        before = list(journal._db.iterdump())
 
         async def restart():
             engine = WorkflowEngine([], [Resource("arm")], journal=journal)
@@ -1228,4 +1723,5 @@ def test_inconsistent_recovery_records_are_rejected_before_database_changes(
             assert engine.resource_snapshot()["recovery_pending"]
 
         asyncio.run(restart())
-        assert journal._load() == before
+        assert journal.prune_completed_runs(0) == 0
+        assert list(journal._db.iterdump()) == before

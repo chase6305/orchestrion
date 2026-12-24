@@ -199,7 +199,7 @@ def test_completion_queue_failure_logs_and_finishes_without_losing_confirmed_suc
             return task
 
         def fail_successor(run, item):
-            if item.node.node_id == "second":
+            if item.node_id == "second":
                 raise failure("completion queue preparation failed")
             original_ready(run, item)
 
